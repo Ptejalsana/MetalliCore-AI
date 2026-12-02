@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { Fragment, useState, useEffect, useRef } from "react";
 
 const API_BASE = "http://127.0.0.1:8000";
 
@@ -112,6 +112,14 @@ function renderInlineBold(str) {
 
 export default function App() {
   const [documents, setDocuments] = useState([]);
+  const [selectedDocId, setSelectedDocId] = useState("");
+  const [summarizing, setSummarizing] = useState(false);
+  const [reindexing, setReindexing] = useState(false);
+  const [generatingReport, setGeneratingReport] = useState(false);
+  const [downloadingDocx, setDownloadingDocx] = useState(false);
+  const [reportError, setReportError] = useState("");
+  const [structuredReport, setStructuredReport] = useState(null);
+  const [activeCitation, setActiveCitation] = useState(null);
   const [status, setStatus] = useState({
     backend: false,
     ollama: false,
@@ -147,7 +155,7 @@ export default function App() {
     setTimeout(() => setToast(null), 5000);
   };
 
-  const refreshSystem = async () => {
+  const refreshSystem = async (preferredDocId = null) => {
     try {
       const [rootRes, docsRes] = await Promise.all([
         fetch(`${API_BASE}/`),
@@ -155,13 +163,25 @@ export default function App() {
       ]);
       const root = await rootRes.json();
       const docs = await docsRes.json();
+      const docsList = docs.documents || [];
       setStatus({
         backend: true,
         ollama: Boolean(root.ollama_running),
         db: Boolean(root.database_connected),
         model: root.llm_model || "llama3.2",
       });
-      setDocuments(docs.documents || []);
+      setDocuments(docsList);
+      if (preferredDocId) {
+        setSelectedDocId(String(preferredDocId));
+      } else if (docsList.length > 0) {
+        setSelectedDocId((prev) =>
+          prev && docsList.some((d) => String(d.id) === String(prev))
+            ? prev
+            : String(docsList[0].id)
+        );
+      } else {
+        setSelectedDocId("");
+      }
     } catch {
       setStatus({ backend: false, ollama: false, db: false, model: "llama3.2" });
     }
@@ -206,11 +226,149 @@ export default function App() {
       );
       setFile(null);
       e.target.reset();
-      refreshSystem();
+      await refreshSystem(data.document_id);
     } catch (err) {
       showToast("error", err.message);
     } finally {
       setUploading(false);
+    }
+  };
+
+  const handleSummarizeFile = async () => {
+    if (!selectedDocId || summarizing || generatingReport || loading) return;
+    const selectedDoc = documents.find((d) => String(d.id) === String(selectedDocId));
+    setMode("chat");
+    setSummarizing(true);
+    setExpandedSource(null);
+
+    const docLabel = selectedDoc ? selectedDoc.file_name : `Document #${selectedDocId}`;
+    setMessages((prev) => [
+      ...prev,
+      { role: "user", content: `Summarize file: ${docLabel}` },
+      { role: "assistant", content: "", sources: [], matchedFiles: [docLabel] },
+    ]);
+
+    try {
+      const res = await fetch(`${API_BASE}/documents/${selectedDocId}/summarize`, {
+        method: "POST",
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `Server error (${res.status})`);
+
+      setMessages((prev) => {
+        const copy = [...prev];
+        copy[copy.length - 1] = {
+          role: "assistant",
+          content: data.summary,
+          sources: data.sources || [],
+          matchedFiles: [data.file_name || docLabel],
+        };
+        return copy;
+      });
+    } catch (err) {
+      setMessages((prev) => {
+        const copy = [...prev];
+        copy[copy.length - 1] = {
+          role: "assistant",
+          content: `Error summarizing file: ${err.message}`,
+          sources: [],
+          matchedFiles: [],
+        };
+        return copy;
+      });
+      showToast("error", err.message);
+    } finally {
+      setSummarizing(false);
+    }
+  };
+
+  const handleReindexDocument = async () => {
+    if (!selectedDocId || reindexing || summarizing || generatingReport || loading) return;
+    setReindexing(true);
+    try {
+      const res = await fetch(`${API_BASE}/documents/${selectedDocId}/reindex`, {
+        method: "POST",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `Server error (${res.status})`);
+      showToast(
+        "success",
+        `Re-indexed "${data.file_name}" with ${data.parser || "docling"} (${data.total_chunks} chunks)`
+      );
+      await refreshSystem(selectedDocId);
+    } catch (err) {
+      showToast("error", `Re-index Error: ${err.message}`);
+    } finally {
+      setReindexing(false);
+    }
+  };
+
+  const handleGenerateStructuredReport = async (customTopic = "") => {
+    if (!selectedDocId) {
+      const msg = "Please upload or select a PDF document first.";
+      setReportError(msg);
+      showToast("error", msg);
+      return;
+    }
+    if (summarizing || generatingReport || loading) return;
+
+    const topicText = typeof customTopic === "string" ? customTopic.trim() : "";
+    setReportError("");
+    setActiveCitation(null);
+    setGeneratingReport(true);
+    try {
+      const res = await fetch(`${API_BASE}/documents/${selectedDocId}/report`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ topic: topicText }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `Server error (${res.status})`);
+      setStructuredReport(data);
+    } catch (err) {
+      const msg = `Report Error: ${err.message}`;
+      setReportError(msg);
+      showToast("error", msg);
+    } finally {
+      setGeneratingReport(false);
+    }
+  };
+
+  const handleDownloadDocx = async () => {
+    if (!structuredReport?.report || downloadingDocx) return;
+    const docId = structuredReport.document_id || selectedDocId;
+    if (!docId) return;
+
+    setDownloadingDocx(true);
+    try {
+      const res = await fetch(`${API_BASE}/documents/${docId}/report/docx`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ report_data: structuredReport.report }),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || `DOCX export failed (${res.status})`);
+      }
+
+      const disposition = res.headers.get("Content-Disposition") || "";
+      const match = disposition.match(/filename\*?=(?:UTF-8'')?"?([^";\n]+)"?/i);
+      const filename = match ? decodeURIComponent(match[1]) : "Material_Specification_Report.docx";
+
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast("success", `Downloaded ${filename}`);
+    } catch (err) {
+      showToast("error", err.message);
+    } finally {
+      setDownloadingDocx(false);
     }
   };
 
@@ -381,7 +539,8 @@ export default function App() {
   };
 
   return (
-    <div style={styles.page}>
+    <div className={structuredReport ? "has-structured-report" : ""} style={styles.page}>
+      <div className="app-chrome">
       <header style={styles.header}>
         <div>
           <div style={styles.badgeRow}>
@@ -504,14 +663,89 @@ export default function App() {
             >
               Formal Technical Report Generator
             </button>
-            {loading && (
+            {(loading || summarizing || generatingReport) && (
               <div style={styles.liveBadge}>
-                Generating locally ({elapsed}s)...
-                <button onClick={stopGeneration} style={styles.stopBtn}>
-                  Stop
-                </button>
+                {summarizing
+                  ? "Summarizing file..."
+                  : generatingReport
+                  ? "Generating structured report..."
+                  : `Generating locally (${elapsed}s)...`}
+                {loading && (
+                  <button onClick={stopGeneration} style={styles.stopBtn}>
+                    Stop
+                  </button>
+                )}
               </div>
             )}
+          </div>
+
+          <div style={styles.docSelectorBar}>
+            <div style={styles.docSelectorGroup}>
+              <label htmlFor="doc-selector" style={styles.docSelectorLabel}>
+                Selected Specification
+              </label>
+              <select
+                id="doc-selector"
+                className="doc-select-control"
+                value={selectedDocId}
+                onChange={(e) => setSelectedDocId(e.target.value)}
+                disabled={documents.length === 0 || summarizing || generatingReport}
+                style={{
+                  ...styles.docSelect,
+                  opacity: documents.length === 0 || summarizing || generatingReport ? 0.65 : 1,
+                }}
+              >
+                {documents.length === 0 ? (
+                  <option value="">No uploaded PDFs</option>
+                ) : (
+                  documents.map((doc) => (
+                    <option key={doc.id} value={String(doc.id)}>
+                      {doc.file_name} ({doc.page_count} pp.)
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+            <div style={styles.docActionsGroup}>
+              <button
+                type="button"
+                onClick={handleReindexDocument}
+                disabled={!selectedDocId || reindexing || summarizing || generatingReport || loading}
+                style={{
+                  ...styles.reindexBtn,
+                  opacity:
+                    !selectedDocId || reindexing || summarizing || generatingReport || loading
+                      ? 0.55
+                      : 1,
+                  cursor:
+                    !selectedDocId || reindexing || summarizing || generatingReport || loading
+                      ? "not-allowed"
+                      : "pointer",
+                }}
+              >
+                {reindexing && <span className="btn-spinner" aria-hidden="true" />}
+                <span>{reindexing ? "Re-indexing..." : "Re-index with Docling"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleSummarizeFile}
+                disabled={!selectedDocId || reindexing || summarizing || generatingReport || loading}
+                style={{
+                  ...styles.summarizeBtn,
+                  opacity:
+                    !selectedDocId || reindexing || summarizing || generatingReport || loading
+                      ? 0.55
+                      : 1,
+                  cursor:
+                    !selectedDocId || reindexing || summarizing || generatingReport || loading
+                      ? "not-allowed"
+                      : "pointer",
+                }}
+              >
+                {summarizing && <span className="btn-spinner" aria-hidden="true" />}
+                <span>{summarizing ? "Summarizing..." : "Summarize File"}</span>
+              </button>
+            </div>
           </div>
 
           {mode === "chat" ? (
@@ -627,8 +861,11 @@ export default function App() {
                     <button
                       key={i}
                       type="button"
-                      onClick={() => runStreamQuery(tpl)}
-                      disabled={loading}
+                      onClick={() => {
+                        setInput(tpl);
+                        handleGenerateStructuredReport(tpl);
+                      }}
+                      disabled={!selectedDocId || generatingReport || summarizing || loading}
                       style={styles.presetChip}
                     >
                       {tpl}
@@ -640,7 +877,7 @@ export default function App() {
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  runStreamQuery(input);
+                  handleGenerateStructuredReport(input);
                 }}
                 style={styles.inputRow}
               >
@@ -648,13 +885,39 @@ export default function App() {
                   type="text"
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
-                  placeholder="Enter custom report topic (e.g., Yield Strength and Creep Properties of Structural Steel)..."
+                  placeholder="Optional custom topic (leave blank for full specification report of selected PDF)..."
                   style={styles.searchInput}
                 />
-                <button type="submit" disabled={loading} style={styles.primaryBtn}>
-                  {loading ? "Generating..." : "Generate Report"}
+                <button
+                  type="submit"
+                  disabled={!selectedDocId || generatingReport || summarizing || loading}
+                  style={{
+                    ...styles.reportActionBtn,
+                    opacity: !selectedDocId || generatingReport || summarizing || loading ? 0.55 : 1,
+                    cursor:
+                      !selectedDocId || generatingReport || summarizing || loading
+                        ? "not-allowed"
+                        : "pointer",
+                  }}
+                >
+                  {generatingReport && <span className="btn-spinner" aria-hidden="true" />}
+                  <span>{generatingReport ? "Generating..." : "Generate Report"}</span>
                 </button>
               </form>
+
+              {reportError && (
+                <div
+                  style={{
+                    ...styles.toast,
+                    margin: "14px 0 0 0",
+                    backgroundColor: "#fef2f2",
+                    borderColor: "#fecaca",
+                    color: "#991b1b",
+                  }}
+                >
+                  {reportError}
+                </div>
+              )}
 
               {(reportContent || loading) && (
                 <div style={styles.reportSheet}>
@@ -717,6 +980,460 @@ export default function App() {
           )}
         </section>
       </main>
+      </div>
+
+      {structuredReport && (
+        <div
+          className="report-modal-overlay"
+          style={styles.modalOverlay}
+          onClick={() => {
+            setStructuredReport(null);
+            setActiveCitation(null);
+          }}
+        >
+          <div
+            className="printable-report-sheet"
+            style={{
+              ...styles.modalContent,
+              maxWidth: activeCitation ? 1160 : 900,
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header-sticky" style={styles.modalHeader}>
+              <div>
+                <span style={styles.reportLabel}>CMTI MATERIAL SPECIFICATION SHEET</span>
+                <h2 style={styles.modalTitle}>Source Document: {structuredReport.file_name}</h2>
+                <div style={styles.modalMeta}>
+                  {structuredReport.page_count ? `${structuredReport.page_count} pages • ` : ""}
+                  Generated {new Date(structuredReport.generated_at || Date.now()).toLocaleString()}
+                </div>
+              </div>
+              <div className="no-print" style={styles.btnGroup}>
+                <button
+                  type="button"
+                  onClick={handleDownloadDocx}
+                  disabled={downloadingDocx}
+                  style={{
+                    ...styles.reportActionBtn,
+                    opacity: downloadingDocx ? 0.6 : 1,
+                    cursor: downloadingDocx ? "not-allowed" : "pointer",
+                  }}
+                >
+                  {downloadingDocx && <span className="btn-spinner" aria-hidden="true" />}
+                  <span>{downloadingDocx ? "Exporting..." : "Download Word (.DOCX)"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStructuredReport(null);
+                    setActiveCitation(null);
+                  }}
+                  style={styles.secondaryBtn}
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+
+            <div className="modal-body-padded cmti-spec-body" style={styles.modalBody}>
+              {activeCitation && (
+                <div className="no-print" style={styles.splitVerifyPanel}>
+                  <div style={styles.splitVerifyHeader}>
+                    <div>
+                      <span style={styles.reportLabel}>PDF-VS-REPORT VERIFICATION</span>
+                      <div style={{ fontSize: 13, fontWeight: 700, color: "#0f172a", marginTop: 2 }}>
+                        {activeCitation.label} — Page {activeCitation.page}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setActiveCitation(null)}
+                      style={styles.secondaryBtn}
+                    >
+                      Close Split View
+                    </button>
+                  </div>
+                  <div style={styles.splitVerifyGrid}>
+                    <div style={styles.splitExcerptBox}>
+                      <div style={styles.citationTitle}>Highlighted PDF Excerpt (Page {activeCitation.page})</div>
+                      <p style={styles.splitExcerptText}>
+                        {activeCitation.excerpt || "No direct text excerpt matched; inspect the rendered PDF page on the right."}
+                      </p>
+                    </div>
+                    <div style={styles.splitIframeWrap}>
+                      <iframe
+                        title={`PDF Page ${activeCitation.page}`}
+                        src={`${API_BASE}/documents/${structuredReport.document_id || selectedDocId}/file#page=${activeCitation.page}`}
+                        style={styles.splitIframe}
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+              {/* 1. SCOPE */}
+              <div style={styles.reportSection}>
+                <h3 style={styles.cmtiHeading}>1. SCOPE:</h3>
+                <p style={styles.cmtiParagraph}>
+                  {structuredReport.report?.scope_description ||
+                    `This specification summarizes the technical supply conditions extracted from ${structuredReport.file_name}.`}
+                </p>
+                {(() => {
+                  const headerSpecs = (structuredReport.report?.equivalent_header_specs || []).slice(0, 5);
+                  return (
+                    <div style={{ overflowX: "auto" }}>
+                      <table className="cmti-table cmti-bordered-grid">
+                        <tbody>
+                          <tr>
+                            <td style={{ ...styles.cmtiLabelCell, width: "18%" }}>Code</td>
+                            <td colSpan={5} style={{ textAlign: "center", fontWeight: 600 }}>
+                              {structuredReport.report?.material_code || "Not specified"}
+                            </td>
+                          </tr>
+                          <tr>
+                            <td style={styles.cmtiLabelCell}>Colour</td>
+                            <td colSpan={5} style={{ textAlign: "center" }}>
+                              {structuredReport.report?.colour_code || "—"}
+                            </td>
+                          </tr>
+                          <tr>
+                            <td style={styles.cmtiLabelCell}>Equivalent Spec.</td>
+                            {[0, 1, 2, 3, 4].map((idx) => (
+                              <td key={idx} style={{ textAlign: "center", minWidth: 95 }}>
+                                {headerSpecs[idx]?.spec_code || ""}
+                              </td>
+                            ))}
+                          </tr>
+                          <tr>
+                            <td style={styles.cmtiLabelCell}>As Per Standard</td>
+                            {[0, 1, 2, 3, 4].map((idx) => (
+                              <td key={idx} style={{ textAlign: "center", minWidth: 95 }}>
+                                {headerSpecs[idx]?.standard || ""}
+                              </td>
+                            ))}
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  );
+                })()}
+              </div>
+
+              {/* 2. SPECIFICATIONS */}
+              <div style={styles.reportSection}>
+                <h3 style={styles.cmtiHeading}>2. SPECIFICATIONS:</h3>
+                {structuredReport.report?.chemical_composition?.length > 0 ? (
+                  <div style={{ overflowX: "auto" }}>
+                    <table className="cmti-table cmti-bordered-grid">
+                      <thead>
+                        <tr>
+                          <th style={{ textAlign: "left" }}>Elements</th>
+                          {structuredReport.report.chemical_composition.map((item, i) => (
+                            <th key={i} style={{ textAlign: "center" }}>
+                              {item.element}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr>
+                          <td style={{ fontWeight: 600 }}>Minimum</td>
+                          {structuredReport.report.chemical_composition.map((item, i) => (
+                            <td key={i} style={{ textAlign: "center" }}>
+                              {item.min_val || "-"}
+                            </td>
+                          ))}
+                        </tr>
+                        <tr>
+                          <td style={{ fontWeight: 600 }}>Maximum</td>
+                          {structuredReport.report.chemical_composition.map((item, i) => (
+                            <td key={i} style={{ textAlign: "center" }}>
+                              {item.max_val || "-"}
+                            </td>
+                          ))}
+                        </tr>
+                        <tr>
+                          <td style={{ fontWeight: 600 }}>Verification</td>
+                          {structuredReport.report.chemical_composition.map((item, i) => (
+                            <td key={i} style={{ textAlign: "center" }}>
+                              <div style={styles.verifyCellStack}>
+                                {item.verification_status && (
+                                  <span
+                                    style={
+                                      item.verification_status === "Verified"
+                                        ? styles.verifiedBadge
+                                        : styles.checkPageBadge
+                                    }
+                                  >
+                                    {item.verification_status}
+                                  </span>
+                                )}
+                                {item.source_page > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setActiveCitation({
+                                        page: item.source_page,
+                                        excerpt: item.source_excerpt || "",
+                                        label: `Element ${item.element}`,
+                                      })
+                                    }
+                                    style={styles.pagePillBtn}
+                                  >
+                                    Page {item.source_page}
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          ))}
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <p style={styles.muted}>No chemical composition limits specified in source document.</p>
+                )}
+              </div>
+
+              {/* 3. CHEMICAL COMPOSITION */}
+              <div style={styles.reportSection}>
+                <h3 style={styles.cmtiHeading}>3. CHEMICAL COMPOSITION:</h3>
+                <p style={styles.cmtiParagraph}>
+                  {structuredReport.report?.composition_footnote
+                    ? `* ${structuredReport.report.composition_footnote} (Reference: ${structuredReport.file_name})`
+                    : `* Chemical composition values above are extracted from ${structuredReport.file_name}. When procured against equivalent standards, composition shall conform to the respective standard.`}
+                </p>
+              </div>
+
+              {/* 4. MECHANICAL PROPERTIES */}
+              <div style={styles.reportSection}>
+                <h3 style={styles.cmtiHeading}>4. MECHANICAL PROPERTIES:</h3>
+                {structuredReport.report?.mechanical_properties?.length > 0 ? (
+                  <div style={{ overflowX: "auto" }}>
+                    <table className="cmti-table cmti-bordered-grid">
+                      <tbody>
+                        {structuredReport.report.mechanical_properties.map((row, i) => {
+                          const unit = (row.unit || "").trim();
+                          const minDisplay = row.min_val ? `${row.min_val} ${unit}`.trim() : "—";
+                          const maxDisplay = row.max_val ? `${row.max_val} ${unit}`.trim() : "—";
+                          return (
+                            <Fragment key={i}>
+                              <tr>
+                                <td rowSpan={2} style={{ fontWeight: 600, width: "34%", verticalAlign: "middle" }}>
+                                  {row.property_name}
+                                </td>
+                                <td style={{ textAlign: "center", width: "14%", fontWeight: 600 }}>Min:</td>
+                                <td style={{ textAlign: "center", width: "26%" }}>{minDisplay}</td>
+                                <td rowSpan={2} style={{ textAlign: "center", width: "26%", verticalAlign: "middle" }}>
+                                  <div style={styles.verifyCellStack}>
+                                    {row.verification_status && (
+                                      <span
+                                        style={
+                                          row.verification_status === "Verified"
+                                            ? styles.verifiedBadge
+                                            : styles.checkPageBadge
+                                        }
+                                      >
+                                        {row.verification_status}
+                                      </span>
+                                    )}
+                                    {row.source_page > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setActiveCitation({
+                                            page: row.source_page,
+                                            excerpt: row.source_excerpt || "",
+                                            label: row.property_name,
+                                          })
+                                        }
+                                        style={styles.pagePillBtn}
+                                      >
+                                        Page {row.source_page}
+                                      </button>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
+                              <tr>
+                                <td style={{ textAlign: "center", width: "14%", fontWeight: 600 }}>Max:</td>
+                                <td style={{ textAlign: "center" }}>{maxDisplay}</td>
+                              </tr>
+                            </Fragment>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <p style={styles.muted}>No mechanical property limits specified in source document.</p>
+                )}
+              </div>
+
+              {/* 5. METALLURGICAL PROPERTIES */}
+              <div style={styles.reportSection}>
+                <h3 style={styles.cmtiHeading}>5. METALLURGICAL PROPERTIES:</h3>
+                {(() => {
+                  const defaultClauses = [
+                    ["5.1", "Austenite grain size"],
+                    ["5.2", "Inclusion rating"],
+                    ["5.3", "Microstructure"],
+                    ["5.4", "Freedom from defects"],
+                    ["5.5", "Depth of decarburization"],
+                    ["5.6", "Heat treatment condition as supplied"],
+                    ["5.7", "Surface condition"],
+                    ["5.8", "Test certificate"],
+                  ];
+                  const items = structuredReport.report?.metallurgical_properties || [];
+                  const byClause = new Map(items.map((m) => [String(m.clause || "").trim(), m]));
+                  const rows = defaultClauses.map(([clause, defParam]) => {
+                    const hit = byClause.get(clause);
+                    return {
+                      label: `${clause} ${hit?.parameter || defParam}`,
+                      requirement: hit?.requirement || "Not specified in source document",
+                      verification_status: hit?.verification_status || "",
+                      source_page: hit?.source_page || 0,
+                      source_excerpt: hit?.source_excerpt || "",
+                    };
+                  });
+                  const defaultSet = new Set(defaultClauses.map(([c]) => c));
+                  items.forEach((m) => {
+                    const c = String(m.clause || "").trim();
+                    if (c && !defaultSet.has(c)) {
+                      rows.push({
+                        label: `${c} ${m.parameter || ""}`.trim(),
+                        requirement: m.requirement || "Not specified in source document",
+                        verification_status: m.verification_status || "",
+                        source_page: m.source_page || 0,
+                        source_excerpt: m.source_excerpt || "",
+                      });
+                    }
+                  });
+                  return (
+                    <div style={{ overflowX: "auto" }}>
+                      <table className="cmti-table cmti-bordered-grid">
+                        <tbody>
+                          {rows.map((r, i) => (
+                            <tr key={i}>
+                              <td style={{ fontWeight: 600, width: "30%" }}>{r.label}</td>
+                              <td>{r.requirement}</td>
+                              <td style={{ width: "20%", textAlign: "center" }}>
+                                <div style={styles.verifyCellStack}>
+                                  {r.verification_status && (
+                                    <span
+                                      style={
+                                        r.verification_status === "Verified"
+                                          ? styles.verifiedBadge
+                                          : styles.checkPageBadge
+                                      }
+                                    >
+                                      {r.verification_status}
+                                    </span>
+                                  )}
+                                  {r.source_page > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setActiveCitation({
+                                          page: r.source_page,
+                                          excerpt: r.source_excerpt || "",
+                                          label: r.label,
+                                        })
+                                      }
+                                      style={styles.pagePillBtn}
+                                    >
+                                      Page {r.source_page}
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  );
+                })()}
+              </div>
+
+              {/* 6. EQUIVALENT SPECIFICATIONS */}
+              <div style={styles.reportSection}>
+                <h3 style={styles.cmtiHeading}>6. EQUIVALENT SPECIFICATIONS:</h3>
+                {structuredReport.report?.equivalent_specifications?.length > 0 ? (
+                  <div style={{ overflowX: "auto" }}>
+                    <table className="cmti-table cmti-bordered-grid">
+                      <thead>
+                        <tr>
+                          <th>Country</th>
+                          <th>Standard Body</th>
+                          <th>Equivalent Grade</th>
+                          <th style={{ textAlign: "center" }}>Verification</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {structuredReport.report.equivalent_specifications.map((row, i) => (
+                          <tr key={i}>
+                            <td style={{ fontWeight: 600 }}>{row.country || "—"}</td>
+                            <td>{row.standard_body || "—"}</td>
+                            <td>{row.grade || "—"}</td>
+                            <td style={{ textAlign: "center" }}>
+                              <div style={styles.verifyCellStack}>
+                                {row.verification_status && (
+                                  <span
+                                    style={
+                                      row.verification_status === "Verified"
+                                        ? styles.verifiedBadge
+                                        : styles.checkPageBadge
+                                    }
+                                  >
+                                    {row.verification_status}
+                                  </span>
+                                )}
+                                {row.source_page > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setActiveCitation({
+                                        page: row.source_page,
+                                        excerpt: row.source_excerpt || "",
+                                        label: `${row.country || "Standard"} ${row.grade || ""}`.trim(),
+                                      })
+                                    }
+                                    style={styles.pagePillBtn}
+                                  >
+                                    Page {row.source_page}
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <p style={styles.muted}>No equivalent specifications listed in source document.</p>
+                )}
+              </div>
+
+              {/* Verified Appendix */}
+              <div style={styles.citationBar}>
+                <div style={styles.citationTitle}>
+                  Verified Source Document: {structuredReport.file_name}
+                </div>
+                {structuredReport.report?.pages_analyzed?.length > 0 && (
+                  <div style={styles.citationChips}>
+                    {structuredReport.report.pages_analyzed.map((pageNum) => (
+                      <span key={pageNum} style={styles.citeChip}>
+                        Page {pageNum}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -798,7 +1515,10 @@ const styles = {
     border: "1px solid #e2e8f0",
     borderRadius: 14,
     padding: 20,
-    minHeight: 650,
+    height: "calc(100vh - 155px)",
+    minHeight: 580,
+    maxHeight: 840,
+    overflow: "hidden",
     display: "flex",
     flexDirection: "column",
   },
@@ -947,10 +1667,10 @@ const styles = {
     cursor: "pointer",
     textAlign: "left",
   },
-  chatContainer: { display: "flex", flexDirection: "column", flex: 1 },
+  chatContainer: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0 },
   chatHistory: {
     flex: 1,
-    maxHeight: 440,
+    minHeight: 0,
     overflowY: "auto",
     display: "flex",
     flexDirection: "column",
@@ -1041,7 +1761,13 @@ const styles = {
     fontWeight: 600,
     cursor: "pointer",
   },
-  reportContainer: { display: "flex", flexDirection: "column" },
+  reportContainer: {
+    display: "flex",
+    flexDirection: "column",
+    flex: 1,
+    minHeight: 0,
+    overflowY: "auto",
+  },
   reportSheet: {
     marginTop: 14,
     border: "1px solid #cbd5e1",
@@ -1102,4 +1828,267 @@ const styles = {
     border: "1px solid #cbd5e1",
   },
   td: { padding: "7px 10px", border: "1px solid #cbd5e1", color: "#334155" },
+  docSelectorBar: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+    flexWrap: "wrap",
+    backgroundColor: "#f8fafc",
+    border: "1px solid #e2e8f0",
+    borderRadius: 10,
+    padding: "10px 14px",
+    marginBottom: 14,
+  },
+  docSelectorGroup: {
+    display: "flex",
+    alignItems: "center",
+    gap: 10,
+    flex: "1 1 280px",
+    minWidth: 0,
+  },
+  docSelectorLabel: {
+    fontSize: 11,
+    fontWeight: 700,
+    color: "#475569",
+    textTransform: "uppercase",
+    letterSpacing: "0.04em",
+    whiteSpace: "nowrap",
+  },
+  docSelect: {
+    flex: 1,
+    minWidth: 180,
+    appearance: "none",
+    WebkitAppearance: "none",
+    padding: "8px 34px 8px 12px",
+    fontSize: 13,
+    fontWeight: 600,
+    color: "#0f172a",
+    backgroundColor: "#ffffff",
+    backgroundImage:
+      "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23475569' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E\")",
+    backgroundRepeat: "no-repeat",
+    backgroundPosition: "right 10px center",
+    border: "1px solid #cbd5e1",
+    borderRadius: 8,
+    boxShadow: "0 1px 2px rgba(15, 23, 42, 0.04)",
+    outline: "none",
+    cursor: "pointer",
+    textOverflow: "ellipsis",
+  },
+  docActionsGroup: {
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+    flexWrap: "wrap",
+  },
+  summarizeBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 7,
+    backgroundColor: "#0f766e",
+    color: "#ffffff",
+    border: "none",
+    borderRadius: 8,
+    padding: "8px 14px",
+    fontSize: 13,
+    fontWeight: 600,
+    whiteSpace: "nowrap",
+  },
+  reindexBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 7,
+    backgroundColor: "#334155",
+    color: "#ffffff",
+    border: "none",
+    borderRadius: 8,
+    padding: "8px 12px",
+    fontSize: 13,
+    fontWeight: 600,
+    whiteSpace: "nowrap",
+  },
+  reportActionBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 7,
+    backgroundColor: "#2563eb",
+    color: "#ffffff",
+    border: "none",
+    borderRadius: 8,
+    padding: "8px 14px",
+    fontSize: 13,
+    fontWeight: 600,
+    whiteSpace: "nowrap",
+  },
+  modalOverlay: {
+    position: "fixed",
+    inset: 0,
+    backgroundColor: "rgba(15, 23, 42, 0.7)",
+    backdropFilter: "blur(3px)",
+    display: "flex",
+    justifyContent: "center",
+    alignItems: "center",
+    padding: "20px",
+    zIndex: 1000,
+  },
+  modalContent: {
+    width: "100%",
+    maxWidth: 900,
+    maxHeight: "85vh",
+    overflowY: "auto",
+    backgroundColor: "#ffffff",
+    borderRadius: 14,
+    border: "1px solid #cbd5e1",
+    boxShadow: "0 24px 48px rgba(15, 23, 42, 0.28)",
+  },
+  modalHeader: {
+    position: "sticky",
+    top: 0,
+    zIndex: 10,
+    backgroundColor: "#ffffff",
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: 16,
+    borderBottom: "2px solid #e2e8f0",
+    padding: "18px 28px 14px 28px",
+    flexWrap: "wrap",
+  },
+  modalBody: {
+    padding: "20px 28px 28px 28px",
+  },
+  modalTitle: {
+    margin: "4px 0 4px 0",
+    fontSize: 19,
+    fontWeight: 700,
+    color: "#0f172a",
+  },
+  modalMeta: {
+    fontSize: 12,
+    color: "#64748b",
+  },
+  reportSection: {
+    marginBottom: 22,
+  },
+  cmtiHeading: {
+    fontSize: 15,
+    fontWeight: 700,
+    color: "#0f172a",
+    margin: "0 0 8px 0",
+    letterSpacing: "0.02em",
+    textTransform: "uppercase",
+  },
+  cmtiParagraph: {
+    fontSize: 14,
+    lineHeight: 1.65,
+    color: "#1e293b",
+    margin: "0 0 12px 0",
+  },
+  cmtiLabelCell: {
+    fontWeight: 600,
+    backgroundColor: "#f8fafc",
+    textAlign: "center",
+  },
+  standardsList: {
+    margin: "8px 0 0 0",
+    paddingLeft: 20,
+    color: "#1e293b",
+    fontSize: 14,
+    lineHeight: 1.65,
+  },
+  standardItem: {
+    marginBottom: 4,
+  },
+  verifyCellStack: {
+    display: "inline-flex",
+    flexDirection: "column",
+    alignItems: "center",
+    gap: 4,
+  },
+  verifiedBadge: {
+    display: "inline-block",
+    backgroundColor: "#dcfce7",
+    color: "#166534",
+    border: "1px solid #86efac",
+    borderRadius: 999,
+    padding: "1px 8px",
+    fontSize: 11,
+    fontWeight: 700,
+    whiteSpace: "nowrap",
+  },
+  checkPageBadge: {
+    display: "inline-block",
+    backgroundColor: "#fef3c7",
+    color: "#92400e",
+    border: "1px solid #fcd34d",
+    borderRadius: 999,
+    padding: "1px 8px",
+    fontSize: 11,
+    fontWeight: 700,
+    whiteSpace: "nowrap",
+  },
+  pagePillBtn: {
+    backgroundColor: "#eff6ff",
+    color: "#1d4ed8",
+    border: "1px solid #93c5fd",
+    borderRadius: 999,
+    padding: "2px 9px",
+    fontSize: 11,
+    fontWeight: 600,
+    cursor: "pointer",
+    whiteSpace: "nowrap",
+  },
+  splitVerifyPanel: {
+    border: "1.5px solid #2563eb",
+    borderRadius: 12,
+    backgroundColor: "#f8fafc",
+    padding: 16,
+    marginBottom: 22,
+  },
+  splitVerifyHeader: {
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: 12,
+    marginBottom: 12,
+    flexWrap: "wrap",
+  },
+  splitVerifyGrid: {
+    display: "grid",
+    gridTemplateColumns: "1fr 1.35fr",
+    gap: 14,
+    alignItems: "stretch",
+  },
+  splitExcerptBox: {
+    backgroundColor: "#ffffff",
+    border: "1px solid #cbd5e1",
+    borderRadius: 8,
+    padding: 14,
+    overflowY: "auto",
+    maxHeight: 380,
+  },
+  splitExcerptText: {
+    margin: "8px 0 0 0",
+    fontSize: 13,
+    lineHeight: 1.65,
+    color: "#0f172a",
+    backgroundColor: "#fef9c3",
+    padding: "10px 12px",
+    borderRadius: 6,
+    border: "1px solid #fde047",
+    whiteSpace: "pre-wrap",
+  },
+  splitIframeWrap: {
+    border: "1px solid #cbd5e1",
+    borderRadius: 8,
+    overflow: "hidden",
+    backgroundColor: "#ffffff",
+    height: 380,
+  },
+  splitIframe: {
+    width: "100%",
+    height: "100%",
+    border: "none",
+  },
 };

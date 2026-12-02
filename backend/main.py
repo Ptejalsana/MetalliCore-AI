@@ -1,24 +1,127 @@
+import os
 import re
+import time
 import json
 import uuid
 import hashlib
 import traceback
 import urllib.request
 import urllib.error
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 
 import pymupdf
-from fastapi import FastAPI, UploadFile, File, HTTPException
+import httpx
+from fastapi import FastAPI, UploadFile, File, HTTPException, Body
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 
 from database import engine, test_connection
+from docx_report import build_cmti_spec_docx
 
-OLLAMA_HOST = "http://127.0.0.1:11434"
+OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")
 PREFERRED_MODEL = "llama3.2"
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", PREFERRED_MODEL)
+SUMMARY_MAX_CHARS = 4500
+REPORT_MAX_CHARS = 5000
+OLLAMA_TIMEOUT_SECONDS = 300.0
+EMBEDDING_MODEL_NAME = "BAAI/bge-small-en-v1.5"
+EMBEDDING_DIM = 384
+_DOCLING_CONVERTER = None
+_EMBEDDING_MODEL = None
+_EMBEDDING_MODEL_CHECKED = False
+_CHUNK_SCHEMA_ENSURED = False
+_HAS_PGVECTOR = False
+
+
+def _get_docling_converter():
+    """Lazy-init Docling converter ONLY as fallback for scanned pages (<40 chars selectable text)."""
+    global _DOCLING_CONVERTER
+    if _DOCLING_CONVERTER is None:
+        from docling.document_converter import DocumentConverter, PdfFormatOption
+        from docling.datamodel.base_models import InputFormat
+        from docling.datamodel.pipeline_options import PdfPipelineOptions
+
+        pipeline_options = PdfPipelineOptions(
+            do_table_structure=True,
+            do_ocr=True,
+        )
+        _DOCLING_CONVERTER = DocumentConverter(
+            format_options={
+                InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options)
+            }
+        )
+    return _DOCLING_CONVERTER
+
+
+def _get_embedding_model():
+    """Load BAAI/bge-small-en-v1.5 once at startup (offline-safe)."""
+    global _EMBEDDING_MODEL, _EMBEDDING_MODEL_CHECKED
+    if not _EMBEDDING_MODEL_CHECKED:
+        _EMBEDDING_MODEL_CHECKED = True
+        try:
+            from sentence_transformers import SentenceTransformer
+
+            try:
+                _EMBEDDING_MODEL = SentenceTransformer(EMBEDDING_MODEL_NAME, local_files_only=True)
+            except Exception:
+                _EMBEDDING_MODEL = SentenceTransformer(EMBEDDING_MODEL_NAME)
+        except Exception as exc:
+            print(f"{EMBEDDING_MODEL_NAME} unavailable, skipping embeddings: {exc}")
+            _EMBEDDING_MODEL = None
+    return _EMBEDDING_MODEL
+
+
+def _embed_texts(texts: List[str]) -> List[Optional[List[float]]]:
+    if not texts:
+        return []
+    model = _get_embedding_model()
+    if model is None:
+        return [None] * len(texts)
+    try:
+        vectors = model.encode(
+            texts,
+            batch_size=64,
+            normalize_embeddings=True,
+            show_progress_bar=False,
+        )
+        return [v.tolist() for v in vectors]
+    except Exception as exc:
+        print(f"Embedding generation failed: {exc}")
+        return [None] * len(texts)
+
+
+def _ensure_chunk_schema() -> None:
+    """Ensure parent_text, chunk_text, embedding(384) columns and GIN FTS index exist."""
+    global _CHUNK_SCHEMA_ENSURED, _HAS_PGVECTOR
+    if _CHUNK_SCHEMA_ENSURED:
+        return
+
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+        _HAS_PGVECTOR = True
+    except Exception:
+        _HAS_PGVECTOR = False
+
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS parent_text TEXT"))
+        conn.execute(text("ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS chunk_text TEXT"))
+        if _HAS_PGVECTOR:
+            conn.execute(text(f"ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS embedding vector({EMBEDDING_DIM})"))
+        else:
+            conn.execute(text("ALTER TABLE document_chunks ADD COLUMN IF NOT EXISTS embedding DOUBLE PRECISION[]"))
+        conn.execute(
+            text("""
+                CREATE INDEX IF NOT EXISTS idx_chunks_chunk_text_fts
+                ON document_chunks USING GIN (to_tsvector('english', COALESCE(chunk_text, content)))
+            """)
+        )
+    _CHUNK_SCHEMA_ENSURED = True
 
 
 def get_local_ollama_status() -> Dict[str, Any]:
@@ -29,44 +132,1348 @@ def get_local_ollama_status() -> Dict[str, Any]:
             data = json.loads(resp.read().decode("utf-8"))
             models = [m["name"] for m in data.get("models", [])]
             chosen = next(
-                (m for m in models if m.startswith(PREFERRED_MODEL)),
-                models[0] if models else PREFERRED_MODEL,
+                (m for m in models if m.startswith(OLLAMA_MODEL)),
+                models[0] if models else OLLAMA_MODEL,
             )
             return {"running": True, "models": models, "active_model": chosen}
     except Exception as exc:
-        return {"running": False, "models": [], "active_model": PREFERRED_MODEL, "error": str(exc)}
+        return {"running": False, "models": [], "active_model": OLLAMA_MODEL, "error": str(exc)}
+
+
+def _trim_parent_text(text_val: str, max_chars: int = 2200) -> str:
+    if not text_val or len(text_val) <= max_chars:
+        return text_val
+    cut = text_val.rfind("\n", 0, max_chars)
+    if cut < max_chars // 2:
+        cut = max_chars
+    return text_val[:cut].strip()
+
+
+def _format_active_heading(heading_stack: List[tuple[int, str]], caption: Optional[str] = None) -> str:
+    parts = [h for _, h in heading_stack if h]
+    if caption and caption not in parts:
+        parts.append(caption)
+    return " > ".join(parts) if parts else "General"
+
+
+def _expand_raw_table_rows(raw_table: List[List[Any]]) -> List[List[str]]:
+    """Expand stacked multi-line cells in PyMuPDF table rows into aligned 1-line rows."""
+    cleaned_rows: List[List[str]] = []
+    for row_idx, row in enumerate(raw_table or []):
+        cell_lines = [
+            [" ".join(ln.split()) for ln in str(cell or "").splitlines() if ln.strip()]
+            for cell in row
+        ]
+        max_lines = max((len(cl) for cl in cell_lines), default=0)
+        if max_lines == 0:
+            continue
+
+        multi_line_cols = sum(1 for cl in cell_lines if len(cl) > 1)
+        if row_idx > 0 and max_lines > 1 and (multi_line_cols >= 2 or max_lines >= 3):
+            for line_idx in range(max_lines):
+                expanded_cells = [
+                    cl[line_idx] if line_idx < len(cl) else ""
+                    for cl in cell_lines
+                ]
+                if any(expanded_cells):
+                    cleaned_rows.append(expanded_cells)
+        else:
+            single_row = [" ".join(cl) for cl in cell_lines]
+            if any(single_row):
+                cleaned_rows.append(single_row)
+
+    if not cleaned_rows:
+        return []
+    num_cols = max(len(r) for r in cleaned_rows)
+    return [r + [""] * (num_cols - len(r)) for r in cleaned_rows]
+
+
+def _table_to_markdown(raw_table: List[List[Any]]) -> str:
+    """Convert PyMuPDF extracted table matrix into a clean row-aligned Markdown pipe table."""
+    padded = _expand_raw_table_rows(raw_table)
+    if not padded:
+        return ""
+    num_cols = len(padded[0])
+    if num_cols == 0:
+        return ""
+
+    header = "| " + " | ".join(padded[0]) + " |"
+    separator = "| " + " | ".join(["---"] * num_cols) + " |"
+    body = ["| " + " | ".join(r) + " |" for r in padded[1:]]
+    return "\n".join([header, separator] + body)
+
+
+CANONICAL_CHEM_ORDER = ["C", "Si", "Mn", "P", "S", "Cr", "Ni", "Mo", "Others"]
+
+_CHEM_HEADER_ALIASES = {
+    "carbon": "C",
+    "c": "C",
+    "silicon": "Si",
+    "si": "Si",
+    "manganese": "Mn",
+    "mn": "Mn",
+    "phosphorus": "P",
+    "phosphorous": "P",
+    "p": "P",
+    "sulfur": "S",
+    "sulphur": "S",
+    "s": "S",
+    "chromium": "Cr",
+    "cr": "Cr",
+    "nickel": "Ni",
+    "ni": "Ni",
+    "molybdenum": "Mo",
+    "mo": "Mo",
+}
+
+_EXTRA_CHEM_TOKENS = {
+    "nitrogen": "N",
+    "n": "N",
+    "titanium": "Ti",
+    "ti": "Ti",
+    "columbium": "Cb",
+    "cb": "Cb",
+    "niobium": "Nb",
+    "nb": "Nb",
+    "copper": "Cu",
+    "cu": "Cu",
+    "vanadium": "V",
+    "v": "V",
+    "tungsten": "W",
+    "w": "W",
+    "aluminum": "Al",
+    "aluminium": "Al",
+    "al": "Al",
+    "boron": "B",
+    "b": "B",
+    "others": "Others",
+    "other": "Others",
+}
+
+
+def _parse_chem_cell(cell_val: str) -> tuple[str, str]:
+    """Parse a chemical limit cell into (min_val, max_val) using '—' for absent bounds."""
+    raw = " ".join((cell_val or "").split()).strip()
+    if not raw or raw in {"-", "—", "–", "...", "…", "N/A", "n/a"}:
+        return "—", "—"
+
+    # Range like 18.0-20.0, 18.0–20.0, 18.0 to 20.0
+    m_range = re.search(r"(\d+(?:\.\d+)?)\s*(?:-|–|—|to)\s*(\d+(?:\.\d+)?)", raw, re.IGNORECASE)
+    if m_range:
+        return m_range.group(1), m_range.group(2)
+
+    m_min = re.search(r"(\d+(?:\.\d+)?)\s*min\b", raw, re.IGNORECASE)
+    if m_min:
+        return m_min.group(1), "—"
+
+    m_single = re.search(r"(\d+(?:\.\d+)?)", raw)
+    if m_single:
+        return "—", m_single.group(1)
+
+    return "—", "—"
+
+
+def _map_chem_columns(header_row: List[str]) -> Dict[int, str]:
+    col_map: Dict[int, str] = {}
+    for idx, h in enumerate(header_row):
+        low = h.lower()
+        tokens = re.findall(r"[a-z]+", low)
+        mapped = None
+        for tok in tokens:
+            if tok in _CHEM_HEADER_ALIASES:
+                mapped = _CHEM_HEADER_ALIASES[tok]
+                break
+        if mapped is None:
+            for tok in tokens:
+                if tok in _EXTRA_CHEM_TOKENS:
+                    mapped = f"EXTRA:{_EXTRA_CHEM_TOKENS[tok]}"
+                    break
+        if mapped:
+            col_map[idx] = mapped
+    return col_map
+
+
+def _map_mech_columns(header_row: List[str]) -> Dict[str, int]:
+    mech_map: Dict[str, int] = {}
+    for idx, h in enumerate(header_row):
+        low = h.lower()
+        if "tensile" in low and "tensile" not in mech_map:
+            mech_map["tensile"] = idx
+        elif "yield" in low and "yield" not in mech_map:
+            mech_map["yield"] = idx
+        elif "elongation" in low and "elongation" not in mech_map:
+            mech_map["elongation"] = idx
+        elif "hardness" in low and "hardness" not in mech_map:
+            mech_map["hardness"] = idx
+    return mech_map
+
+
+def _select_grade_row(
+    rows_with_pages: List[tuple[int, List[str]]], target_grade: str
+) -> Optional[tuple[int, List[str]]]:
+    if not rows_with_pages:
+        return None
+    if target_grade and target_grade.strip():
+        toks = [t.lower() for t in re.findall(r"[A-Za-z0-9\-]+", target_grade) if len(t) >= 2]
+        for pg, row in rows_with_pages:
+            row_str = " ".join(row).lower()
+            if any(tok in row_str for tok in toks):
+                return pg, row
+    # Default flagship on multi-grade ASTM A312: TP304 / S30400
+    for pg, row in rows_with_pages:
+        row_str = " ".join(row).lower()
+        if "tp304" in row_str or "s30400" in row_str:
+            return pg, row
+    # Otherwise pick the most complete data row (most numeric cells), never an incomplete stub row
+    best_pair = None
+    best_num_count = 0
+    for pg, row in rows_with_pages:
+        num_count = sum(1 for c in row if re.search(r"\d", c))
+        if num_count > best_num_count:
+            best_num_count = num_count
+            best_pair = (pg, row)
+    return best_pair or rows_with_pages[0]
+
+
+def _parse_mech_value(cell_val: str, header_hint: str) -> tuple[str, str, str]:
+    """Parse a mechanical cell (e.g., '75 [515]' or '850-1000') into (min_val, max_val, unit)."""
+    raw = " ".join((cell_val or "").split()).strip()
+    if not raw or raw in {"-", "—", "–", "...", "…"}:
+        return "", "", ""
+
+    # Dual ksi [MPa] format like "75 [515]" or "75 (515)"
+    m_dual = re.match(r"^(\d+(?:\.\d+)?)\s*[\[\(]\s*(\d+(?:\.\d+)?)\s*[\]\)]$", raw)
+    if m_dual:
+        return f"{m_dual.group(1)} ksi [{m_dual.group(2)} MPa]", "—", ""
+
+    m_range = re.search(r"(\d+(?:\.\d+)?)\s*(?:-|–|—|to)\s*(\d+(?:\.\d+)?)", raw, re.IGNORECASE)
+    unit = ""
+    h_low = (header_hint or "").lower()
+    if "mpa" in raw.lower() or "mpa" in h_low:
+        unit = "MPa"
+    elif "ksi" in raw.lower() or "ksi" in h_low:
+        unit = "ksi"
+    elif "hbs" in raw.lower() or "hbs" in h_low:
+        unit = "HBS"
+    elif "hb" in raw.lower() or "hb" in h_low:
+        unit = "HB"
+    elif "hrc" in raw.lower() or "hrc" in h_low:
+        unit = "HRC"
+    elif "%" in raw or "%" in h_low or "elongation" in h_low:
+        unit = "%"
+
+    if m_range:
+        return m_range.group(1), m_range.group(2), unit
+
+    m_num = re.search(r"(\d+(?:\.\d+)?)", raw)
+    if m_num:
+        return m_num.group(1), "—", unit
+    return raw, "—", unit
+
+
+def _group_words_into_rows(words: List[tuple], y_tol: float = 3.0) -> List[List[tuple]]:
+    """Group PyMuPDF get_text('words') tuples into horizontal rows within y_tol points."""
+    if not words:
+        return []
+    sorted_w = sorted(words, key=lambda w: (w[1], w[0]))
+    rows: List[List[tuple]] = []
+    current_row: List[tuple] = [sorted_w[0]]
+    current_y = sorted_w[0][1]
+
+    for w in sorted_w[1:]:
+        if abs(w[1] - current_y) <= y_tol:
+            current_row.append(w)
+        else:
+            current_row.sort(key=lambda item: item[0])
+            rows.append(current_row)
+            current_row = [w]
+            current_y = w[1]
+
+    if current_row:
+        current_row.sort(key=lambda item: item[0])
+        rows.append(current_row)
+    return rows
+
+
+def _build_grade_patterns(grade_hint: str) -> List[re.Pattern]:
+    """Build strict word-boundary regexes so e.g. TP304 never matches TP304H/TP304L."""
+    if not grade_hint or not grade_hint.strip():
+        return []
+    toks = [t for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9\-/]*", grade_hint.strip()) if len(t) >= 2]
+    return [re.compile(rf"(?<![A-Za-z0-9]){re.escape(t)}(?![A-Za-z0-9])", re.IGNORECASE) for t in toks]
+
+
+def _merge_hyphenated_words(words: List[tuple]) -> List[tuple]:
+    """Merge hyphen-wrapped header/label words (e.g. 'Manga-' + 'nese') into single tokens."""
+    if not words:
+        return []
+    used: set[int] = set()
+    merged: List[tuple] = []
+    for i, w in enumerate(words):
+        if i in used:
+            continue
+        txt = str(w[4]).strip()
+        if txt.endswith("-") and len(txt) >= 3 and txt[:-1].isalpha():
+            best_j = None
+            best_dist = 1e9
+            for j, w2 in enumerate(words):
+                if j == i or j in used:
+                    continue
+                t2 = str(w2[4]).strip()
+                if not t2 or not re.match(r"^[A-Za-z]+$", t2):
+                    continue
+                dx = abs(w2[0] - w[0])
+                dy = w2[1] - w[1]
+                if dx <= 20.0 and -4.0 <= dy <= 16.0:
+                    dist = dx + abs(dy)
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_j = j
+            if best_j is not None:
+                w2 = words[best_j]
+                used.add(best_j)
+                merged.append((
+                    min(w[0], w2[0]),
+                    min(w[1], w2[1]),
+                    max(w[2], w2[2]),
+                    max(w[3], w2[3]),
+                    txt[:-1] + str(w2[4]).strip(),
+                    w[5], w[6], w[7],
+                ))
+                continue
+        merged.append(w)
+    return merged
+
+
+def _match_chem_token(raw_tok: str) -> Optional[str]:
+    """Match an element header token (stripping trailing footnote letters like 'NitrogenC')."""
+    if not raw_tok or any(ch.isdigit() for ch in raw_tok):
+        return None
+    clean = re.sub(r"[^A-Za-z]", "", raw_tok or "")
+    if not clean:
+        return None
+    low = clean.lower()
+    if low in _CHEM_HEADER_ALIASES:
+        return _CHEM_HEADER_ALIASES[low]
+    if low in _EXTRA_CHEM_TOKENS:
+        return f"EXTRA:{_EXTRA_CHEM_TOKENS[low]}"
+    if len(clean) >= 4 and clean[-1].isupper():
+        low_trim = clean[:-1].lower()
+        if low_trim in _CHEM_HEADER_ALIASES:
+            return _CHEM_HEADER_ALIASES[low_trim]
+        if low_trim in _EXTRA_CHEM_TOKENS:
+            return f"EXTRA:{_EXTRA_CHEM_TOKENS[low_trim]}"
+    return None
+
+
+def _extract_grade_specs_by_coords(pdf_path: str, target_grade: str = "") -> Dict[str, Any]:
+    """Coordinate-based word-grid table extractor supporting both standard and 90°-transposed tables."""
+    grade_pats = _build_grade_patterns(target_grade)
+    default_pats = _build_grade_patterns("TP304 S30400")
+
+    def _matches_any(text: str, pats: List[re.Pattern]) -> bool:
+        return any(p.search(text) for p in pats)
+
+    matched_grade_name = ""
+    matched_uns_code = ""
+    covered_grades: List[str] = []
+    chemical_composition: List[Dict[str, Any]] = []
+    mechanical_properties: List[Dict[str, Any]] = []
+
+    # Fallback accumulators for horizontal multi-page tables
+    active_chem_cols: List[tuple[float, str]] = []
+    horiz_chem_rows: List[tuple[int, List[tuple]]] = []
+
+    active_mech_cols: Dict[str, float] = {}
+    mech_x_min: float = 165.0
+    mech_x_max: float = 310.0
+    mech_page_candidates: List[tuple[int, float, float, float, Dict[str, float], List[tuple], List[List[tuple]]]] = []
+
+    with pymupdf.open(pdf_path) as doc:
+        for page_idx in range(len(doc)):
+            page_no = page_idx + 1
+            page = doc[page_idx]
+            raw_words = page.get_text("words") or []
+            if not raw_words:
+                continue
+            words = _merge_hyphenated_words(raw_words)
+            rows = _group_words_into_rows(words, y_tol=3.0)
+
+            # --- A. Detect Chemical Elements on this page ---
+            elem_tokens: List[tuple[float, float, str, tuple]] = []
+            for w in words:
+                key = _match_chem_token(str(w[4]))
+                if key:
+                    elem_tokens.append(((w[0] + w[2]) / 2.0, (w[1] + w[3]) / 2.0, key, w))
+
+            distinct_elems = {k for _, _, k, _ in elem_tokens}
+            if len(distinct_elems) >= 4 and not chemical_composition:
+                # Filter to full-word element labels if >= 4 exist (avoids stray single-letter footnote 'C')
+                full_word_elems = [et for et in elem_tokens if len(re.sub(r"[^A-Za-z]", "", str(et[3][4]))) >= 4]
+                check_elems = full_word_elems if len(full_word_elems) >= 4 else elem_tokens
+                xs = [xc for xc, _, _, _ in check_elems]
+                ys = [yc for _, yc, _, _ in check_elems]
+                x_spread = max(xs) - min(xs)
+                y_spread = max(ys) - min(ys)
+
+                # Case 1: Transposed / 90°-Rotated Table (Elements stacked vertically on left, grades as columns along x)
+                if y_spread > 120.0 and x_spread < 90.0:
+                    elem_tokens = check_elems
+                    max_elem_x = max(w[2] for _, _, _, w in elem_tokens)
+                    grade_cand_words = [
+                        w for w in words
+                        if w[0] > max_elem_x + 5.0
+                        and re.match(r"^(?:[A-Z]{1,4}\d{2,5}[A-Z0-9\-]*|[A-Z]\d{5})$", re.sub(r"[,:;]$", "", str(w[4]).strip()))
+                    ]
+
+                    chosen_word = None
+                    if grade_pats:
+                        for w in grade_cand_words:
+                            if _matches_any(str(w[4]), grade_pats):
+                                chosen_word = w
+                                break
+                    if chosen_word is None:
+                        for w in grade_cand_words:
+                            if _matches_any(str(w[4]), default_pats):
+                                chosen_word = w
+                                break
+                    if chosen_word is None and grade_cand_words:
+                        chosen_word = grade_cand_words[0]
+
+                    if chosen_word is not None:
+                        col_x0 = chosen_word[0]
+                        col_words = [w for w in words if abs(w[0] - col_x0) <= 3.8]
+                        # Identify Grade & UNS in this column
+                        for cw in col_words:
+                            ct = re.sub(r"[,:;]$", "", str(cw[4]).strip())
+                            if re.match(r"^[A-Z]\d{5}$", ct) and not matched_uns_code:
+                                matched_uns_code = ct
+                            elif re.match(r"^(?:TP|S|EN|AISI|SS)\w*\d+", ct, re.IGNORECASE) and not re.match(r"^[A-Z]\d{5}$", ct):
+                                if not matched_grade_name:
+                                    matched_grade_name = ct
+                        if not matched_grade_name:
+                            matched_grade_name = re.sub(r"[,:;]$", "", str(chosen_word[4]).strip())
+
+                        # Collect other grades near the chosen word's y-band
+                        for w in grade_cand_words:
+                            if abs(w[1] - chosen_word[1]) <= 20.0:
+                                gt = re.sub(r"[,:;]$", "", str(w[4]).strip())
+                                if gt not in covered_grades and gt != matched_grade_name:
+                                    covered_grades.append(gt)
+
+                        by_elem: Dict[str, tuple[str, str]] = {}
+                        others_parts: List[str] = []
+                        for _xc, ey, ekey, _ew in elem_tokens:
+                            # Find closest word in col_words within +-12pt of element y
+                            near = [cw for cw in col_words if abs(((cw[1] + cw[3]) / 2.0) - ey) <= 12.0]
+                            if not near:
+                                continue
+                            best_w = min(near, key=lambda cw: abs(((cw[1] + cw[3]) / 2.0) - ey))
+                            val_str = str(best_w[4]).strip()
+                            mn, mx = _parse_chem_cell(val_str)
+                            if ekey.startswith("EXTRA:"):
+                                extra_sym = ekey.split(":", 1)[1]
+                                if mn != "—" or mx != "—":
+                                    if mn != "—" and mx != "—":
+                                        others_parts.append(f"{extra_sym}: {mn}-{mx}")
+                                    elif mx != "—":
+                                        others_parts.append(f"{extra_sym}: {mx} max")
+                                    else:
+                                        others_parts.append(f"{extra_sym}: {mn} min")
+                            elif ekey in CANONICAL_CHEM_ORDER and ekey not in by_elem:
+                                if mn != "—" or mx != "—":
+                                    by_elem[ekey] = (mn, mx)
+
+                        if by_elem:
+                            for elem in CANONICAL_CHEM_ORDER:
+                                if elem == "Others":
+                                    chemical_composition.append({
+                                        "element": "Others",
+                                        "min_val": "—",
+                                        "max_val": "; ".join(others_parts) if others_parts else "—",
+                                        "source_page": page_no,
+                                    })
+                                else:
+                                    mn, mx = by_elem.get(elem, ("—", "—"))
+                                    chemical_composition.append({
+                                        "element": elem,
+                                        "min_val": mn,
+                                        "max_val": mx,
+                                        "source_page": page_no,
+                                    })
+
+            # Case 2: Standard Horizontal Chemical Header Row
+            for row in rows:
+                row_texts = [str(w[4]).strip() for w in row]
+                row_str_low = " ".join(row_texts).lower()
+
+                chem_hits: List[tuple[float, str]] = []
+                for w in row:
+                    ckey = _match_chem_token(str(w[4]))
+                    if ckey:
+                        chem_hits.append(((w[0] + w[2]) / 2.0, ckey))
+
+                if len(chem_hits) >= 3:
+                    active_chem_cols = chem_hits
+                    continue
+
+                if active_chem_cols and any(re.search(r"\d+\.\d+", t) for t in row_texts):
+                    horiz_chem_rows.append((page_no, row))
+
+            # --- B. Detect Mechanical Table Header Band on this page ---
+            for r_idx, row in enumerate(rows):
+                row_str_low = " ".join(str(w[4]).strip().lower() for w in row)
+                if not ("tensile" in row_str_low or ("yield" in row_str_low and "strength" in row_str_low) or "hardness" in row_str_low):
+                    continue
+                # Verify it's a real table header (check this row + next 2 rows within 28pt)
+                band_words: List[tuple] = []
+                base_y = row[0][1]
+                for w in words:
+                    if -5.0 <= (w[1] - base_y) <= 28.0:
+                        band_words.append(w)
+                band_low = " ".join(str(w[4]).lower() for w in band_words)
+                if not any(kw in band_low for kw in ("ksi", "mpa", "strength", "hardness", "elongation", "yield")):
+                    continue
+
+                new_mech_cols: Dict[str, float] = {}
+                prop_x0s: List[float] = []
+                prop_x1s: List[float] = []
+                for w in band_words:
+                    tok = re.sub(r"[^a-z]", "", str(w[4]).lower())
+                    xc = (w[0] + w[2]) / 2.0
+                    if tok == "tensile" and "tensile" not in new_mech_cols:
+                        new_mech_cols["tensile"] = xc
+                        prop_x0s.append(float(w[0]))
+                        prop_x1s.append(float(w[2]))
+                    elif tok == "yield" and "yield" not in new_mech_cols:
+                        new_mech_cols["yield"] = xc
+                        prop_x0s.append(float(w[0]))
+                        prop_x1s.append(float(w[2]))
+                    elif tok == "hardness" and "hardness" not in new_mech_cols:
+                        new_mech_cols["hardness"] = xc
+                        prop_x0s.append(float(w[0]))
+                        prop_x1s.append(float(w[2]))
+                    elif tok == "elongation" and "elongation" not in new_mech_cols:
+                        new_mech_cols["elongation"] = xc
+
+                if new_mech_cols and prop_x0s:
+                    mx_min = min(prop_x0s) - 14.0
+                    mx_max = max(prop_x1s) + 65.0
+                    mech_page_candidates.append((page_no, base_y, mx_min, mx_max, new_mech_cols, words, rows))
+                    break
+
+    # --- Fallback for Standard Horizontal Chemical Table (including Min/Max single-grade tables) ---
+    if not chemical_composition and active_chem_cols and horiz_chem_rows:
+        min_row = None
+        max_row = None
+        for pg, r in horiz_chem_rows:
+            first_low = str(r[0][4]).strip().lower() if r else ""
+            if first_low.startswith("min"):
+                min_row = (pg, r)
+            elif first_low.startswith("max"):
+                max_row = (pg, r)
+
+        if min_row or max_row:
+            chem_pg = (min_row or max_row)[0]
+            min_map: Dict[str, str] = {}
+            max_map: Dict[str, str] = {}
+            min_col_x = min(xc for xc, _ in active_chem_cols) - 22.0
+            if min_row:
+                for w in min_row[1]:
+                    wx = (w[0] + w[2]) / 2.0
+                    if wx < min_col_x:
+                        continue
+                    nearest_x, nearest_key = min(active_chem_cols, key=lambda col: abs(col[0] - wx))
+                    if abs(nearest_x - wx) <= 55.0 and re.search(r"\d", str(w[4])):
+                        min_map[nearest_key] = str(w[4]).strip()
+            if max_row:
+                for w in max_row[1]:
+                    wx = (w[0] + w[2]) / 2.0
+                    if wx < min_col_x:
+                        continue
+                    nearest_x, nearest_key = min(active_chem_cols, key=lambda col: abs(col[0] - wx))
+                    if abs(nearest_x - wx) <= 55.0 and re.search(r"\d", str(w[4])):
+                        max_map[nearest_key] = str(w[4]).strip()
+            for elem in CANONICAL_CHEM_ORDER:
+                chemical_composition.append({
+                    "element": elem,
+                    "min_val": min_map.get(elem, "—"),
+                    "max_val": max_map.get(elem, "—"),
+                    "source_page": chem_pg,
+                })
+        else:
+            # Multi-grade horizontal table
+            chosen_chem = None
+            pats_to_use = grade_pats or default_pats
+            for pg, r in horiz_chem_rows:
+                row_txt = " ".join(str(w[4]) for w in r)
+                if _matches_any(row_txt, pats_to_use):
+                    chosen_chem = (pg, r)
+                    break
+            if chosen_chem is None:
+                chosen_chem = max(horiz_chem_rows, key=lambda item: sum(1 for w in item[1] if re.search(r"\d+\.\d+", str(w[4]))))
+
+            chem_pg, chem_row = chosen_chem
+            min_col_x = min(xc for xc, _ in active_chem_cols) - 22.0
+            if not matched_grade_name:
+                gtoks = [str(w[4]).strip() for w in chem_row if w[0] < min_col_x and not re.match(r"^\d+\.\d+$", str(w[4]).strip())]
+                if gtoks:
+                    matched_grade_name = gtoks[0]
+
+            by_elem: Dict[str, tuple[str, str]] = {}
+            others_parts: List[str] = []
+            for w in chem_row:
+                wx = (w[0] + w[2]) / 2.0
+                if wx < min_col_x:
+                    continue
+                val_str = str(w[4]).strip()
+                if not (re.search(r"\d", val_str) or val_str in {"-", "—", "–"}):
+                    continue
+                nearest_x, nearest_key = min(active_chem_cols, key=lambda col: abs(col[0] - wx))
+                if abs(nearest_x - wx) > 55.0:
+                    continue
+                if nearest_key.startswith("EXTRA:"):
+                    extra_sym = nearest_key.split(":", 1)[1]
+                    mn, mx = _parse_chem_cell(val_str)
+                    if mn != "—" or mx != "—":
+                        others_parts.append(f"{extra_sym}: {mn}-{mx}" if (mn != "—" and mx != "—") else f"{extra_sym}: {mx if mx != '—' else mn}")
+                elif nearest_key in CANONICAL_CHEM_ORDER and nearest_key not in by_elem:
+                    by_elem[nearest_key] = _parse_chem_cell(val_str)
+
+            for elem in CANONICAL_CHEM_ORDER:
+                if elem == "Others":
+                    chemical_composition.append({
+                        "element": "Others",
+                        "min_val": "—",
+                        "max_val": "; ".join(others_parts) if others_parts else "—",
+                        "source_page": chem_pg,
+                    })
+                else:
+                    mn, mx = by_elem.get(elem, ("—", "—"))
+                    chemical_composition.append({
+                        "element": elem,
+                        "min_val": mn,
+                        "max_val": mx,
+                        "source_page": chem_pg,
+                    })
+
+    # --- Parse Mechanical Properties (strictly right of mx_min and left of mx_max) ---
+    pats_mech = grade_pats or _build_grade_patterns(f"{matched_grade_name} {matched_uns_code}".strip()) or default_pats
+    for mech_pg, header_y, mx_min, mx_max, cols_map, page_words, page_rows in mech_page_candidates:
+        # Candidate rows below header_y where left-column tokens match target grade
+        matched_row = None
+        for r in page_rows:
+            if r[0][1] <= header_y + 10.0:
+                continue
+            left_txt = " ".join(str(w[4]).strip() for w in r if w[0] < mx_min)
+            if _matches_any(left_txt, pats_mech):
+                matched_row = r
+                break
+
+        if matched_row is None:
+            # Fallback to first data row with bracket values in property columns
+            for r in page_rows:
+                if r[0][1] <= header_y + 10.0:
+                    continue
+                prop_txt = " ".join(str(w[4]).strip() for w in r if mx_min <= w[0] <= mx_max)
+                if re.search(r"\d+(?:\.\d+)?\s*\[\s*\d+(?:\.\d+)?\s*\]", prop_txt):
+                    matched_row = r
+                    break
+
+        if matched_row is None:
+            continue
+
+        row_y = sum(w[1] for w in matched_row) / len(matched_row)
+        # Try exact row (+-4pt) first, then +-18pt vertical band if needed
+        for y_band in (4.5, 18.0):
+            band_prop_words = sorted(
+                [
+                    w for w in page_words
+                    if abs(w[1] - row_y) <= y_band and mx_min <= w[0] <= mx_max
+                ],
+                key=lambda w: (round(w[1], 1), w[0]),
+            )
+            joined_vals = " ".join(str(w[4]).strip() for w in band_prop_words)
+            bracket_matches = re.findall(r"(\d+(?:\.\d+)?)\s*\[\s*(\d+(?:\.\d+)?)\s*\]", joined_vals)
+            if bracket_matches:
+                t_ksi, t_mpa = bracket_matches[0]
+                mechanical_properties.append({
+                    "property_name": "Tensile Strength",
+                    "min_val": f"{t_ksi} ksi [{t_mpa} MPa]",
+                    "max_val": "—",
+                    "unit": "",
+                    "source_page": mech_pg,
+                })
+                if len(bracket_matches) >= 2:
+                    y_ksi, y_mpa = bracket_matches[1]
+                    mechanical_properties.append({
+                        "property_name": "Yield Strength",
+                        "min_val": f"{y_ksi} ksi [{y_mpa} MPa]",
+                        "max_val": "—",
+                        "unit": "",
+                        "source_page": mech_pg,
+                    })
+                break
+
+        if not mechanical_properties and cols_map:
+            val_words = [w for w in matched_row if mx_min <= w[0] <= mx_max]
+            for key, label in (("tensile", "Tensile Strength"), ("yield", "Yield Strength"), ("hardness", "Hardness")):
+                if key not in cols_map:
+                    continue
+                target_x = cols_map[key]
+                cand_w = [w for w in val_words if abs(((w[0] + w[2]) / 2.0) - target_x) <= 50.0 and re.search(r"\d", str(w[4]))]
+                if cand_w:
+                    mn, mx, unit = _parse_mech_value(str(cand_w[0][4]), key)
+                    if mn:
+                        mechanical_properties.append({
+                            "property_name": label,
+                            "min_val": mn,
+                            "max_val": mx,
+                            "unit": unit,
+                            "source_page": mech_pg,
+                        })
+
+        # Extract Elongation footer rows on this mechanical page
+        elong_header_row = None
+        for r in page_rows:
+            r_low = " ".join(str(w[4]).lower() for w in r)
+            if "elongation" in r_low and ("longi" in r_low or "trans" in r_low or "%" in r_low):
+                elong_header_row = r
+                break
+
+        if elong_header_row is not None:
+            el_y = elong_header_row[0][1]
+            long_x = None
+            trans_x = None
+            for w in elong_header_row:
+                wl = str(w[4]).lower()
+                if "longi" in wl:
+                    long_x = (w[0] + w[2]) / 2.0
+                elif "trans" in wl:
+                    trans_x = (w[0] + w[2]) / 2.0
+
+            below_rows = [r for r in page_rows if el_y + 6.0 <= r[0][1] <= el_y + 70.0]
+            chosen_el_row = None
+            # Check for grade-specific elongation row first
+            for br in below_rows:
+                br_txt = " ".join(str(w[4]) for w in br)
+                if "except" not in br_txt.lower() and _matches_any(br_txt, pats_mech):
+                    chosen_el_row = br
+                    break
+            if chosen_el_row is None:
+                for br in below_rows:
+                    br_txt = " ".join(str(w[4]) for w in br).lower()
+                    if "all grades" in br_txt or "elongation" in br_txt:
+                        chosen_el_row = br
+                        break
+            if chosen_el_row is not None:
+                el_nums = [w for w in chosen_el_row if w[0] >= mx_min and re.match(r"^\d+(?:\.\d+)?%?$", str(w[4]).strip())]
+                parts: List[str] = []
+                if long_x is not None and el_nums:
+                    lw = min(el_nums, key=lambda w: abs(((w[0] + w[2]) / 2.0) - long_x))
+                    if abs(((lw[0] + lw[2]) / 2.0) - long_x) <= 35.0:
+                        parts.append(f"{str(lw[4]).strip().rstrip('%')}% Longitudinal")
+                if trans_x is not None and el_nums:
+                    tw = min(el_nums, key=lambda w: abs(((w[0] + w[2]) / 2.0) - trans_x))
+                    if abs(((tw[0] + tw[2]) / 2.0) - trans_x) <= 35.0:
+                        parts.append(f"{str(tw[4]).strip().rstrip('%')}% Transverse")
+                if not parts and el_nums:
+                    parts = [f"{str(w[4]).strip().rstrip('%')}%" for w in el_nums[:2]]
+                if parts:
+                    mechanical_properties.append({
+                        "property_name": "Elongation",
+                        "min_val": " / ".join(parts),
+                        "max_val": "—",
+                        "unit": "",
+                        "source_page": mech_pg,
+                    })
+
+        if mechanical_properties:
+            break
+
+    other_grades = [g for g in covered_grades if g.lower() != matched_grade_name.lower()][:5]
+    return {
+        "matched_grade": matched_grade_name,
+        "matched_uns": matched_uns_code,
+        "other_grades": other_grades,
+        "chemical_composition": chemical_composition,
+        "mechanical_properties": mechanical_properties,
+    }
+
+
+def _extract_pdf_spec_tables(pdf_path: str, target_grade: str = "") -> Dict[str, Any]:
+    """Deterministically extract Chemical Composition & Mechanical Properties for target_grade via PyMuPDF."""
+    chem_headers: Optional[List[str]] = None
+    chem_col_map: Dict[int, str] = {}
+    chem_rows: List[tuple[int, List[str]]] = []
+
+    mech_headers: Optional[List[str]] = None
+    mech_col_map: Dict[str, int] = {}
+    mech_rows: List[tuple[int, List[str]]] = []
+    elongation_notes: List[tuple[int, str]] = []
+
+    with pymupdf.open(pdf_path) as doc:
+        for page_idx in range(len(doc)):
+            page_no = page_idx + 1
+            page = doc[page_idx]
+            if len(page.get_drawings()) < 2:
+                continue
+
+            finder = page.find_tables()
+            tables = getattr(finder, "tables", []) or []
+            if not tables:
+                continue
+
+            page_text_lines = [ln.strip() for ln in (page.get_text("text") or "").splitlines() if ln.strip()]
+            for ln in page_text_lines:
+                low_ln = ln.lower()
+                if "elongation" in low_ln and any(ch.isdigit() for ch in ln):
+                    elongation_notes.append((page_no, ln))
+
+            for tbl in tables:
+                expanded = _expand_raw_table_rows(tbl.extract())
+                if len(expanded) < 2:
+                    continue
+
+                header_row = expanded[0]
+                c_map = _map_chem_columns(header_row)
+                m_map = _map_mech_columns(header_row)
+
+                # Handle 2-row header if row 1 also has subheaders (e.g. ksi / MPa)
+                data_start = 1
+                if len(expanded) >= 3:
+                    r1_low = " ".join(expanded[1]).lower()
+                    if any(u in r1_low for u in ("ksi", "mpa", "max", "min", "%")) and not any(
+                        tok in r1_low for tok in ("tp304", "tp316", "s30400", "817m40")
+                    ):
+                        combined_hdr = [f"{a} {b}".strip() for a, b in zip(expanded[0], expanded[1])]
+                        c_map2 = _map_chem_columns(combined_hdr)
+                        m_map2 = _map_mech_columns(combined_hdr)
+                        if len(c_map2) >= len(c_map):
+                            c_map = c_map2
+                            header_row = combined_hdr
+                        if len(m_map2) >= len(m_map):
+                            m_map = m_map2
+                            header_row = combined_hdr
+                        data_start = 2
+
+                if len(c_map) >= 3:
+                    chem_headers = header_row
+                    chem_col_map = c_map
+                    for r in expanded[data_start:]:
+                        chem_rows.append((page_no, r))
+                elif len(m_map) >= 1:
+                    mech_headers = header_row
+                    mech_col_map = m_map
+                    for r in expanded[data_start:]:
+                        mech_rows.append((page_no, r))
+                elif chem_headers and len(expanded[0]) == len(chem_headers) and any(
+                    re.search(r"\d", c) for c in expanded[0]
+                ):
+                    for r in expanded:
+                        chem_rows.append((page_no, r))
+                elif mech_headers and len(expanded[0]) == len(mech_headers) and any(
+                    re.search(r"\d", c) for c in expanded[0]
+                ):
+                    for r in expanded:
+                        mech_rows.append((page_no, r))
+
+    matched_grade_name = ""
+    covered_grades: List[str] = []
+    for _pg, r in chem_rows or mech_rows:
+        candidate = (r[0] if r else "").strip()
+        if candidate and candidate not in covered_grades and len(candidate) <= 24:
+            covered_grades.append(candidate)
+
+    # Build canonical 9-column chemical composition
+    chemical_composition: List[Dict[str, Any]] = []
+    chem_match = _select_grade_row(chem_rows, target_grade)
+    if chem_match and chem_col_map:
+        chem_pg, chem_row = chem_match
+        if chem_row and chem_row[0].strip():
+            matched_grade_name = chem_row[0].strip()
+
+        by_elem: Dict[str, tuple[str, str]] = {}
+        others_parts: List[str] = []
+        for col_idx, mapped_key in chem_col_map.items():
+            if col_idx >= len(chem_row):
+                continue
+            cell_val = chem_row[col_idx]
+            if mapped_key.startswith("EXTRA:"):
+                extra_sym = mapped_key.split(":", 1)[1]
+                mn, mx = _parse_chem_cell(cell_val)
+                if mn != "—" or mx != "—":
+                    if mn != "—" and mx != "—":
+                        others_parts.append(f"{extra_sym}: {mn}-{mx}")
+                    elif mx != "—":
+                        others_parts.append(f"{extra_sym}: {mx} max")
+                    else:
+                        others_parts.append(f"{extra_sym}: {mn} min")
+            elif mapped_key in CANONICAL_CHEM_ORDER:
+                by_elem[mapped_key] = _parse_chem_cell(cell_val)
+
+        for elem in CANONICAL_CHEM_ORDER:
+            if elem == "Others":
+                if others_parts:
+                    chemical_composition.append({
+                        "element": "Others",
+                        "min_val": "—",
+                        "max_val": "; ".join(others_parts),
+                        "source_page": chem_pg,
+                    })
+                else:
+                    chemical_composition.append({
+                        "element": "Others",
+                        "min_val": "—",
+                        "max_val": "—",
+                        "source_page": chem_pg,
+                    })
+            else:
+                mn, mx = by_elem.get(elem, ("—", "—"))
+                chemical_composition.append({
+                    "element": elem,
+                    "min_val": mn,
+                    "max_val": mx,
+                    "source_page": chem_pg,
+                })
+
+    # Build mechanical properties
+    mechanical_properties: List[Dict[str, Any]] = []
+    mech_match = _select_grade_row(mech_rows, target_grade or matched_grade_name)
+    if mech_match and mech_col_map:
+        mech_pg, mech_row = mech_match
+        if not matched_grade_name and mech_row and mech_row[0].strip():
+            matched_grade_name = mech_row[0].strip()
+
+        label_map = [
+            ("tensile", "Tensile Strength"),
+            ("yield", "Yield Strength"),
+            ("elongation", "Elongation"),
+            ("hardness", "Hardness"),
+        ]
+        for key, prop_label in label_map:
+            if key not in mech_col_map:
+                continue
+            c_idx = mech_col_map[key]
+            if c_idx >= len(mech_row):
+                continue
+            hdr_hint = mech_headers[c_idx] if mech_headers and c_idx < len(mech_headers) else ""
+            mn, mx, unit = _parse_mech_value(mech_row[c_idx], hdr_hint)
+            if mn:
+                mechanical_properties.append({
+                    "property_name": prop_label,
+                    "min_val": mn,
+                    "max_val": mx,
+                    "unit": unit,
+                    "source_page": mech_pg,
+                })
+
+        if "elongation" not in mech_col_map and elongation_notes:
+            el_pg, el_txt = elongation_notes[0]
+            m_long = re.search(r"(\d+(?:\.\d+)?)\s*%?\s*longitudinal", el_txt, re.IGNORECASE)
+            m_trans = re.search(r"(\d+(?:\.\d+)?)\s*%?\s*transverse", el_txt, re.IGNORECASE)
+            if m_long or m_trans:
+                parts = []
+                if m_long:
+                    parts.append(f"{m_long.group(1)}% (Long.)")
+                if m_trans:
+                    parts.append(f"{m_trans.group(1)}% (Trans.)")
+                mechanical_properties.append({
+                    "property_name": "Elongation",
+                    "min_val": " / ".join(parts),
+                    "max_val": "—",
+                    "unit": "",
+                    "source_page": el_pg,
+                })
+
+    other_grades = [g for g in covered_grades if g.lower() != matched_grade_name.lower()][:5]
+    return {
+        "matched_grade": matched_grade_name,
+        "other_grades": other_grades,
+        "chemical_composition": chemical_composition,
+        "mechanical_properties": mechanical_properties,
+    }
+
+
+_extract_exact_pdf_tables = _extract_pdf_spec_tables
+_extract_grade_tables_from_pdf = _extract_pdf_spec_tables
+
+
+def _overlaps_any_table(
+    block_bbox: tuple[float, float, float, float],
+    table_bboxes: List[tuple[float, float, float, float]],
+) -> bool:
+    """Return True if a text block overlaps any detected table bounding box."""
+    bx0, by0, bx1, by1 = block_bbox
+    b_area = max(1.0, (bx1 - bx0) * (by1 - by0))
+    cx = (bx0 + bx1) / 2.0
+    cy = (by0 + by1) / 2.0
+
+    for tx0, ty0, tx1, ty1 in table_bboxes:
+        if tx0 <= cx <= tx1 and ty0 <= cy <= ty1:
+            return True
+        ix0 = max(bx0, tx0)
+        iy0 = max(by0, ty0)
+        ix1 = min(bx1, tx1)
+        iy1 = min(by1, ty1)
+        if ix1 > ix0 and iy1 > iy0:
+            inter_area = (ix1 - ix0) * (iy1 - iy0)
+            if inter_area / b_area > 0.25:
+                return True
+    return False
+
+
+_NUMBERED_HEADING_RE = re.compile(r"^(\d+(?:\.\d+){0,3})\.?\s+([A-Z].*)$")
+_KEYWORD_HEADING_RE = re.compile(r"^(?:Table|Section|Chapter|Appendix)\s+[A-Z0-9]+.*$", re.IGNORECASE)
+
+
+def _detect_heading(text_val: str) -> Optional[tuple[int, str]]:
+    """Detect section/table headings from a PyMuPDF text block."""
+    clean = " ".join((text_val or "").split())
+    if not clean or len(clean) > 140 or "\n" in text_val.strip():
+        return None
+
+    m_num = _NUMBERED_HEADING_RE.match(clean)
+    if m_num:
+        level = m_num.group(1).count(".") + 1
+        return level, clean
+
+    if _KEYWORD_HEADING_RE.match(clean):
+        return 2, clean
+
+    alpha_chars = [c for c in clean if c.isalpha()]
+    if (
+        4 <= len(clean) <= 65
+        and not clean.endswith(".")
+        and len(alpha_chars) >= 3
+        and sum(1 for c in alpha_chars if c.isupper()) / len(alpha_chars) >= 0.8
+    ):
+        return 1, clean
+
+    return None
+
+
+def _extract_scanned_page_with_docling(file_path: str, page_no: int) -> str:
+    """Fallback to Docling OCR ONLY for scanned pages with near-zero selectable text."""
+    try:
+        converter = _get_docling_converter()
+        conv_res = converter.convert(file_path, page_range=(page_no, page_no))
+        return conv_res.document.export_to_markdown(page_no=page_no).strip()
+    except Exception as exc:
+        print(f"Docling scanned-page fallback failed on page {page_no}: {exc}")
+        return ""
 
 
 def extract_pdf_text(file_path: str) -> Dict[str, Any]:
-    pages = []
+    """Fast native PyMuPDF table + heading extractor with Docling fallback for scanned pages."""
+    pages: List[Dict[str, Any]] = []
+    heading_stack: List[tuple[int, str]] = []
+    used_docling_fallback = False
+
     with pymupdf.open(file_path) as doc:
         total_pages = len(doc)
         for page_index in range(total_pages):
+            page_no = page_index + 1
             page = doc[page_index]
-            content = page.get_text("text").strip()
-            if content:
+            raw_text = (page.get_text("text") or "").strip()
+
+            # Scanned page fallback (< 40 chars of selectable text)
+            if len(raw_text) < 40:
+                docling_md = _extract_scanned_page_with_docling(file_path, page_no)
+                if docling_md:
+                    used_docling_fallback = True
+                    active_heading = _format_active_heading(heading_stack)
+                    tagged = f"[Page {page_no} | Heading: {active_heading}]\n{docling_md}"
+                    pages.append({
+                        "page_number": page_no,
+                        "content": tagged,
+                        "parent_text": _trim_parent_text(tagged, max_chars=2200),
+                    })
+                elif raw_text:
+                    active_heading = _format_active_heading(heading_stack)
+                    tagged = f"[Page {page_no} | Heading: {active_heading}]\n{raw_text}"
+                    pages.append({
+                        "page_number": page_no,
+                        "content": tagged,
+                        "parent_text": _trim_parent_text(tagged, max_chars=2200),
+                    })
+                continue
+
+            # 1. Detect native tables via page.find_tables() (only when page has vector lines/drawings)
+            table_items: List[tuple[float, float, str, str]] = []
+            table_bboxes: List[tuple[float, float, float, float]] = []
+            try:
+                if len(page.get_drawings()) >= 2:
+                    finder = page.find_tables()
+                    for tbl in getattr(finder, "tables", []) or []:
+                        md_tbl = _table_to_markdown(tbl.extract())
+                        if md_tbl:
+                            bbox = tuple(tbl.bbox)
+                            table_bboxes.append(bbox)
+                            table_items.append((bbox[1], bbox[0], "table", md_tbl))
+            except Exception as exc:
+                print(f"Table detection warning on page {page_no}: {exc}")
+
+            # 2. Extract non-table text blocks in reading order, excluding table bboxes
+            text_items: List[tuple[float, float, str, str]] = []
+            for blk in page.get_text("blocks") or []:
+                if len(blk) < 7 or blk[6] != 0:
+                    continue
+                bbox = (float(blk[0]), float(blk[1]), float(blk[2]), float(blk[3]))
+                if table_bboxes and _overlaps_any_table(bbox, table_bboxes):
+                    continue
+                blk_text = (blk[4] or "").strip()
+                if blk_text:
+                    text_items.append((bbox[1], bbox[0], "text", blk_text))
+
+            # 3. Merge in reading order (top-to-bottom, left-to-right) and bind headings
+            ordered_items = sorted(text_items + table_items, key=lambda it: (round(it[0], 1), round(it[1], 1)))
+            page_blocks: List[str] = []
+
+            for _y0, _x0, kind, content_str in ordered_items:
+                if kind == "text":
+                    heading_hit = _detect_heading(content_str)
+                    if heading_hit:
+                        lvl, h_title = heading_hit
+                        while heading_stack and heading_stack[-1][0] >= lvl:
+                            heading_stack.pop()
+                        heading_stack.append((lvl, h_title))
+                        continue
+                    active_heading = _format_active_heading(heading_stack)
+                    page_blocks.append(f"[Page {page_no} | Heading: {active_heading}]\n{content_str}")
+                else:
+                    active_heading = _format_active_heading(heading_stack)
+                    page_blocks.append(f"[Page {page_no} | Heading: {active_heading}]\n{content_str}")
+
+            page_content = "\n\n".join(page_blocks).strip()
+            if not page_content and raw_text:
+                active_heading = _format_active_heading(heading_stack)
+                page_content = f"[Page {page_no} | Heading: {active_heading}]\n{raw_text}"
+
+            if page_content:
                 pages.append({
-                    "page_number": page_index + 1,
-                    "content": content,
+                    "page_number": page_no,
+                    "content": page_content,
+                    "parent_text": _trim_parent_text(page_content, max_chars=2200),
                 })
-    return {"total_pages": total_pages, "pages": pages}
+
+    parser_name = "pymupdf+docling" if used_docling_fallback else "pymupdf"
+    return {"total_pages": total_pages, "pages": pages, "parser": parser_name}
 
 
-def create_chunks(text_content: str, chunk_size: int = 850, chunk_overlap: int = 150) -> List[str]:
-    if not text_content:
+def _split_long_table_by_rows(
+    table_text: str, heading_prefix: str = "", max_chars: int = 1800
+) -> List[str]:
+    """Split an oversized Markdown table only at complete row boundaries, preserving headers."""
+    lines = [ln for ln in table_text.splitlines() if ln.strip()]
+    if not lines:
         return []
+
+    header_lines: List[str] = []
+    body_lines = lines
+    if len(lines) >= 2 and re.match(r"^\s*\|[\s:\-\|]+\|\s*$", lines[1]):
+        header_lines = lines[:2]
+        body_lines = lines[2:]
+
+    prefix_lines = [heading_prefix] if heading_prefix else []
+    base_lines = prefix_lines + header_lines
+    base_len = len("\n".join(base_lines))
+
+    chunks: List[str] = []
+    current_lines: List[str] = list(base_lines)
+    current_len = base_len
+
+    for row in body_lines:
+        row_len = len(row) + (1 if current_lines else 0)
+        if current_lines and len(current_lines) > len(base_lines) and current_len + row_len > max_chars:
+            chunks.append("\n".join(current_lines))
+            current_lines = list(base_lines) + [row]
+            current_len = base_len + (1 if base_len else 0) + len(row)
+        else:
+            current_lines.append(row)
+            current_len += row_len
+
+    if current_lines:
+        chunks.append("\n".join(current_lines))
+    return chunks
+
+
+def _split_plain_text(
+    text_block: str, heading_prefix: str = "", chunk_size: int = 600, chunk_overlap: int = 100
+) -> List[str]:
+    full = f"{heading_prefix}\n{text_block}" if heading_prefix else text_block
+    if len(full) <= chunk_size:
+        return [full]
+
+    eff_size = max(200, chunk_size - (len(heading_prefix) + 1 if heading_prefix else 0))
     chunks: List[str] = []
     start = 0
-    text_length = len(text_content)
+    text_length = len(text_block)
     while start < text_length:
-        end = start + chunk_size
-        chunk_text = text_content[start:end].strip()
-        if chunk_text:
-            chunks.append(chunk_text)
+        end = min(text_length, start + eff_size)
+        if end < text_length:
+            nl = text_block.rfind("\n", start, end)
+            sp = text_block.rfind(" ", start, end)
+            split_at = max(nl, sp)
+            if split_at > start + eff_size // 2:
+                end = split_at
+        part = text_block[start:end].strip()
+        if part:
+            chunks.append(f"{heading_prefix}\n{part}" if heading_prefix else part)
         if end >= text_length:
             break
-        start += (chunk_size - chunk_overlap)
+        start = max(start + 1, end - chunk_overlap)
     return chunks
+
+
+def create_chunks(
+    text_content: str,
+    chunk_size: int = 600,
+    chunk_overlap: int = 100,
+    max_table_chunk_size: int = 1800,
+) -> List[str]:
+    """Split page text into ~600-char child chunks while keeping Markdown tables & headings intact."""
+    if not text_content or not text_content.strip():
+        return []
+
+    heading_re = re.compile(r"^\[Page \d+ \| Heading: .+\]$")
+    lines = text_content.splitlines()
+    blocks: List[tuple[bool, str, str]] = []  # (is_table, heading_prefix, body_text)
+
+    i = 0
+    n = len(lines)
+    active_prefix = ""
+    while i < n:
+        stripped = lines[i].lstrip()
+        if not stripped:
+            i += 1
+            continue
+
+        if heading_re.match(stripped):
+            active_prefix = stripped
+            i += 1
+            continue
+
+        is_table_line = stripped.startswith("|") and "|" in stripped[1:]
+        if is_table_line:
+            tbl_lines = []
+            while i < n:
+                s = lines[i].lstrip()
+                if s.startswith("|") and "|" in s[1:]:
+                    tbl_lines.append(lines[i])
+                    i += 1
+                else:
+                    break
+            blocks.append((True, active_prefix, "\n".join(tbl_lines).strip()))
+            active_prefix = ""
+        else:
+            para_lines = []
+            while i < n:
+                s = lines[i].lstrip()
+                if not s or heading_re.match(s) or (s.startswith("|") and "|" in s[1:]):
+                    break
+                para_lines.append(lines[i])
+                i += 1
+            para_text = "\n".join(para_lines).strip()
+            if para_text:
+                blocks.append((False, active_prefix, para_text))
+                active_prefix = ""
+
+    chunks: List[str] = []
+    buf = ""
+
+    for is_table, prefix, body in blocks:
+        full_block = f"{prefix}\n{body}" if prefix else body
+        if is_table:
+            if len(full_block) > max_table_chunk_size:
+                if buf:
+                    chunks.append(buf)
+                    buf = ""
+                chunks.extend(
+                    _split_long_table_by_rows(body, heading_prefix=prefix, max_chars=max_table_chunk_size)
+                )
+                continue
+
+            candidate = f"{buf}\n\n{full_block}" if buf else full_block
+            if len(candidate) <= max_table_chunk_size:
+                buf = candidate
+            else:
+                if buf:
+                    chunks.append(buf)
+                buf = full_block
+        else:
+            if len(full_block) > chunk_size:
+                if buf:
+                    chunks.append(buf)
+                    buf = ""
+                chunks.extend(
+                    _split_plain_text(
+                        body, heading_prefix=prefix, chunk_size=chunk_size, chunk_overlap=chunk_overlap
+                    )
+                )
+                continue
+
+            candidate = f"{buf}\n\n{full_block}" if buf else full_block
+            if len(candidate) <= chunk_size:
+                buf = candidate
+            else:
+                if buf:
+                    chunks.append(buf)
+                buf = full_block
+
+    if buf:
+        chunks.append(buf)
+
+    return chunks
+
+
+def _store_document_chunks(connection, document_id: int, pages: List[Dict[str, Any]]) -> int:
+    """Chunk pages, generate embeddings if available, and insert parent-child rows into document_chunks."""
+    records: List[Dict[str, Any]] = []
+    chunk_idx = 0
+    for page in pages:
+        parent_text = page.get("parent_text") or _trim_parent_text(page["content"], max_chars=2200)
+        for chunk in create_chunks(page["content"]):
+            records.append({
+                "document_id": document_id,
+                "chunk_index": chunk_idx,
+                "page_number": page["page_number"],
+                "content": chunk,
+                "chunk_text": chunk,
+                "parent_text": parent_text,
+            })
+            chunk_idx += 1
+
+    if not records:
+        return 0
+
+    embeddings = _embed_texts([r["chunk_text"] for r in records])
+    insert_sql = (
+        """
+        INSERT INTO document_chunks
+        (document_id, chunk_index, page_number, content, chunk_text, parent_text, embedding)
+        VALUES
+        (:document_id, :chunk_index, :page_number, :content, :chunk_text, :parent_text, CAST(:embedding AS vector))
+        """
+        if _HAS_PGVECTOR
+        else """
+        INSERT INTO document_chunks
+        (document_id, chunk_index, page_number, content, chunk_text, parent_text, embedding)
+        VALUES
+        (:document_id, :chunk_index, :page_number, :content, :chunk_text, :parent_text, :embedding)
+        """
+    )
+
+    for rec, vec in zip(records, embeddings):
+        emb_param: Any = None
+        if vec is not None:
+            emb_param = f"[{','.join(f'{x:.6f}' for x in vec)}]" if _HAS_PGVECTOR else vec
+        connection.execute(
+            text(insert_sql),
+            {**rec, "embedding": emb_param},
+        )
+
+    return len(records)
 
 
 STOPWORDS = {
@@ -123,9 +1530,16 @@ def retrieve_relevant_chunks(query: str, limit: int = 4) -> List[Dict[str, Any]]
     return matches
 
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    _get_embedding_model()
+    yield
+
+
 app = FastAPI(
     title="AI-Based Material Specification Knowledge Retrieval (Offline)",
     version="3.2",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -134,6 +1548,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -150,6 +1565,660 @@ class ChatRequest(BaseModel):
     question: str
     history: Optional[List[ChatMessage]] = []
     mode: str = "chat"
+    document_id: Optional[int] = None
+
+
+class EquivalentHeaderSpecItem(BaseModel):
+    spec_code: str
+    standard: str = ""
+
+
+class ChemicalCompositionItem(BaseModel):
+    element: str
+    min_val: str = ""
+    max_val: str = ""
+    source_page: int = 0
+
+
+class MechanicalPropertyItem(BaseModel):
+    property_name: str
+    min_val: str = ""
+    max_val: str = ""
+    unit: str = ""
+    source_page: int = 0
+
+
+class MetallurgicalPropertyItem(BaseModel):
+    clause: str
+    parameter: str
+    requirement: str = "Not specified in source document"
+    source_page: int = 0
+
+
+class EquivalentSpecificationItem(BaseModel):
+    country: str
+    standard_body: str = ""
+    grade: str = ""
+    source_page: int = 0
+
+
+class ReportSchema(BaseModel):
+    scope_description: str = ""
+    material_code: str = "Not specified"
+    colour_code: str = "—"
+    equivalent_header_specs: List[EquivalentHeaderSpecItem] = Field(default_factory=list)
+    chemical_composition: List[ChemicalCompositionItem] = Field(default_factory=list)
+    composition_footnote: str = ""
+    mechanical_properties: List[MechanicalPropertyItem] = Field(default_factory=list)
+    metallurgical_properties: List[MetallurgicalPropertyItem] = Field(default_factory=list)
+    equivalent_specifications: List[EquivalentSpecificationItem] = Field(default_factory=list)
+    pages_analyzed: List[int] = Field(default_factory=list)
+
+
+class ReportPart1Schema(BaseModel):
+    scope_description: str = ""
+    material_code: str = "Not specified in source document"
+    colour_code: str = "—"
+    equivalent_header_specs: List[EquivalentHeaderSpecItem] = Field(default_factory=list)
+    chemical_composition: List[ChemicalCompositionItem] = Field(default_factory=list)
+    composition_footnote: str = ""
+    mechanical_properties: List[MechanicalPropertyItem] = Field(default_factory=list)
+
+
+class ReportPart2Schema(BaseModel):
+    metallurgical_properties: List[MetallurgicalPropertyItem] = Field(default_factory=list)
+    equivalent_specifications: List[EquivalentSpecificationItem] = Field(default_factory=list)
+
+
+class ReportQualitativeSchema(BaseModel):
+    scope_description: str = ""
+    material_code: str = "Not specified in source document"
+    colour_code: str = "—"
+    equivalent_header_specs: List[EquivalentHeaderSpecItem] = Field(default_factory=list)
+    composition_footnote: str = ""
+    metallurgical_properties: List[MetallurgicalPropertyItem] = Field(default_factory=list)
+    equivalent_specifications: List[EquivalentSpecificationItem] = Field(default_factory=list)
+
+
+class DocumentReportRequest(BaseModel):
+    topic: Optional[str] = ""
+
+
+class DocxReportRequest(BaseModel):
+    report_data: Dict[str, Any]
+
+
+def _get_document_or_404(document_id: int) -> Dict[str, Any]:
+    with engine.connect() as connection:
+        row = connection.execute(
+            text("""
+                SELECT id, file_name, file_path, page_count, processing_status, uploaded_at
+                FROM material_documents
+                WHERE id = :doc_id
+            """),
+            {"doc_id": document_id},
+        ).mappings().first()
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Document {document_id} not found")
+    return dict(row)
+
+
+def _extract_excerpt(content: str, match_start: int, match_end: int, max_len: int = 250) -> str:
+    if not content:
+        return ""
+    if len(content) <= max_len:
+        return content.strip()
+    half = max(0, (max_len - (match_end - match_start)) // 2)
+    start = max(0, match_start - half)
+    end = min(len(content), start + max_len)
+    if end - start < max_len:
+        start = max(0, end - max_len)
+    snippet = content[start:end].strip()
+    if start > 0:
+        snippet = "..." + snippet
+    if end < len(content):
+        snippet = snippet + "..."
+    return snippet[:260]
+
+
+def _find_verification_match(
+    candidates: List[str],
+    preferred_page: int,
+    chunks_by_page: Dict[int, List[Dict[str, Any]]],
+    all_chunks: List[Dict[str, Any]],
+) -> tuple[str, str, int]:
+    tokens: List[str] = []
+    for raw in candidates:
+        val = str(raw or "").strip()
+        if not val or val in {"-", "–", "—", "N/A", "Not specified", "Not specified in source document"}:
+            continue
+        # Extract numeric tokens (e.g., 0.36, 180, 850) and alphanumeric grade tokens (e.g., 817M40, 4340, EN24)
+        for num in re.findall(r"\d+(?:\.\d+)?", val):
+            if num not in tokens:
+                tokens.append(num)
+        if len(val) >= 2 and val not in tokens:
+            tokens.append(val)
+
+    ordered_pools: List[List[Dict[str, Any]]] = []
+    if preferred_page and preferred_page in chunks_by_page:
+        ordered_pools.append(chunks_by_page[preferred_page])
+    ordered_pools.append(all_chunks)
+
+    for pool in ordered_pools:
+        for chunk in pool:
+            content = chunk.get("content") or ""
+            for tok in tokens:
+                pattern = re.compile(re.escape(tok), re.IGNORECASE)
+                m = pattern.search(content)
+                if m:
+                    excerpt = _extract_excerpt(content, m.start(), m.end(), max_len=250)
+                    matched_page = chunk.get("page_number") or preferred_page or 0
+                    return "Verified", excerpt, int(matched_page)
+
+    if preferred_page and preferred_page in chunks_by_page and chunks_by_page[preferred_page]:
+        fallback_content = chunks_by_page[preferred_page][0].get("content") or ""
+        return "Check Page", fallback_content[:250].strip(), int(preferred_page)
+    return "Check Page", "", int(preferred_page or 0)
+
+
+def _verify_report_against_chunks(
+    document_id: int,
+    report_data: Dict[str, Any],
+    retrieved_chunks: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Verify extracted numeric values and grades strictly against the retrieved prompt chunks."""
+    if retrieved_chunks is not None:
+        all_chunks = [dict(r) for r in retrieved_chunks]
+    else:
+        with engine.connect() as connection:
+            rows = connection.execute(
+                text("""
+                    SELECT id, chunk_index, page_number, content
+                    FROM document_chunks
+                    WHERE document_id = :doc_id
+                    ORDER BY page_number ASC NULLS LAST, chunk_index ASC, id ASC
+                """),
+                {"doc_id": document_id},
+            ).mappings().all()
+        all_chunks = [dict(r) for r in rows]
+
+    chunks_by_page: Dict[int, List[Dict[str, Any]]] = {}
+    for ch in all_chunks:
+        pg = ch.get("page_number")
+        if pg is not None:
+            chunks_by_page.setdefault(int(pg), []).append(ch)
+
+    verified = dict(report_data)
+
+    for item in verified.get("chemical_composition") or []:
+        status, excerpt, pg = _find_verification_match(
+            [item.get("min_val"), item.get("max_val"), item.get("element")],
+            int(item.get("source_page") or 0),
+            chunks_by_page,
+            all_chunks,
+        )
+        item["verification_status"] = status
+        item["source_excerpt"] = excerpt
+        if pg:
+            item["source_page"] = pg
+
+    for item in verified.get("mechanical_properties") or []:
+        status, excerpt, pg = _find_verification_match(
+            [item.get("min_val"), item.get("max_val"), item.get("property_name")],
+            int(item.get("source_page") or 0),
+            chunks_by_page,
+            all_chunks,
+        )
+        item["verification_status"] = status
+        item["source_excerpt"] = excerpt
+        if pg:
+            item["source_page"] = pg
+
+    for item in verified.get("metallurgical_properties") or []:
+        req_text = str(item.get("requirement") or "").strip()
+        if not req_text or req_text.lower() == "not specified in source document":
+            item["verification_status"] = "Check Page"
+            item["source_excerpt"] = ""
+        else:
+            status, excerpt, pg = _find_verification_match(
+                [req_text, item.get("parameter")],
+                int(item.get("source_page") or 0),
+                chunks_by_page,
+                all_chunks,
+            )
+            item["verification_status"] = status
+            item["source_excerpt"] = excerpt
+            if pg:
+                item["source_page"] = pg
+
+    for item in verified.get("equivalent_specifications") or []:
+        status, excerpt, pg = _find_verification_match(
+            [item.get("grade"), item.get("standard_body"), item.get("country")],
+            int(item.get("source_page") or 0),
+            chunks_by_page,
+            all_chunks,
+        )
+        item["verification_status"] = status
+        item["source_excerpt"] = excerpt
+        if pg:
+            item["source_page"] = pg
+
+    return verified
+
+
+def _get_fallback_document_chunks(
+    document_id: int, limit: int = 6, min_page: int = 1
+) -> List[Dict[str, Any]]:
+    with engine.connect() as connection:
+        result = connection.execute(
+            text("""
+                SELECT dc.id, dc.chunk_index, dc.page_number, dc.content, md.file_name
+                FROM document_chunks dc
+                JOIN material_documents md ON dc.document_id = md.id
+                WHERE dc.document_id = :doc_id
+                  AND (dc.page_number IS NULL OR dc.page_number >= :min_page)
+                ORDER BY dc.page_number ASC NULLS LAST, dc.chunk_index ASC, dc.id ASC
+                LIMIT :lim
+            """),
+            {"doc_id": document_id, "min_page": min_page, "lim": limit},
+        )
+        rows = [dict(row) for row in result.mappings().all()]
+    if not rows and min_page > 1:
+        return _get_fallback_document_chunks(document_id, limit=limit, min_page=1)
+    return rows
+
+
+def _query_matches_early_alloy_code(document_id: int, query_text: str) -> bool:
+    """Return True if query_text contains an alloy/grade code present on pages 1-2."""
+    codes = [
+        tok
+        for tok in re.findall(r"[A-Za-z0-9\-]+", query_text or "")
+        if any(ch.isdigit() for ch in tok) and len(tok) >= 2
+    ]
+    if not codes:
+        return False
+
+    like_clauses = " OR ".join([f"COALESCE(chunk_text, content) ILIKE :code_{i}" for i in range(min(len(codes), 6))])
+    params: Dict[str, Any] = {"doc_id": document_id}
+    for i, code in enumerate(codes[:6]):
+        params[f"code_{i}"] = f"%{code}%"
+
+    with engine.connect() as connection:
+        hit = connection.execute(
+            text(f"""
+                SELECT 1
+                FROM document_chunks
+                WHERE document_id = :doc_id
+                  AND page_number IS NOT NULL
+                  AND page_number < 3
+                  AND ({like_clauses})
+                LIMIT 1
+            """),
+            params,
+        ).scalar()
+    return bool(hit)
+
+
+def retrieve_adaptive_context(
+    document_id: int, query_text: str, top_k: int = 6
+) -> List[Dict[str, Any]]:
+    """Adaptive parent-child retrieval: full pages for <=15 pp., RRF hybrid + parent expansion for >15 pp."""
+    doc = _get_document_or_404(document_id)
+    page_count = int(doc.get("page_count") or 0)
+    file_name = doc["file_name"]
+
+    # Small Document Mode (<= 20 pages): return ordered parent_text blocks starting from Page 1
+    if page_count <= 20:
+        with engine.connect() as connection:
+            rows = connection.execute(
+                text("""
+                    SELECT dc.id, dc.chunk_index, dc.page_number,
+                           COALESCE(dc.parent_text, dc.chunk_text, dc.content) AS parent_text,
+                           md.file_name
+                    FROM document_chunks dc
+                    JOIN material_documents md ON dc.document_id = md.id
+                    WHERE dc.document_id = :doc_id
+                    ORDER BY dc.page_number ASC NULLS LAST, dc.chunk_index ASC, dc.id ASC
+                """),
+                {"doc_id": document_id},
+            ).mappings().all()
+
+        seen_pages = set()
+        results: List[Dict[str, Any]] = []
+        for row in rows:
+            pg = row["page_number"]
+            if pg is not None and pg in seen_pages:
+                continue
+            if pg is not None:
+                seen_pages.add(pg)
+            p_text = row["parent_text"] or ""
+            results.append({
+                "id": row["id"],
+                "chunk_index": row["chunk_index"],
+                "page_number": pg,
+                "file_name": file_name,
+                "content": p_text,
+                "parent_text": p_text,
+            })
+        return results
+
+    # Large Document Mode (> 15 pages): RRF (pgvector cosine + PostgreSQL websearch_to_tsquery)
+    min_page = 1 if _query_matches_early_alloy_code(document_id, query_text) else 3
+    cand_limit = max(top_k * 4, 20)
+    clean_query = (query_text or "").strip()
+
+    kw_rows: List[Dict[str, Any]] = []
+    if clean_query:
+        try:
+            with engine.connect() as connection:
+                kw_res = connection.execute(
+                    text("""
+                        SELECT dc.id, dc.chunk_index, dc.page_number,
+                               COALESCE(dc.parent_text, dc.chunk_text, dc.content) AS parent_text,
+                               md.file_name,
+                               ts_rank_cd(
+                                   to_tsvector('english', COALESCE(dc.chunk_text, dc.content)),
+                                   websearch_to_tsquery('english', :q)
+                               ) AS kw_score
+                        FROM document_chunks dc
+                        JOIN material_documents md ON dc.document_id = md.id
+                        WHERE dc.document_id = :doc_id
+                          AND (dc.page_number IS NULL OR dc.page_number >= :min_page)
+                          AND to_tsvector('english', COALESCE(dc.chunk_text, dc.content)) @@ websearch_to_tsquery('english', :q)
+                        ORDER BY kw_score DESC, dc.page_number ASC NULLS LAST, dc.chunk_index ASC
+                        LIMIT :lim
+                    """),
+                    {"doc_id": document_id, "min_page": min_page, "q": clean_query, "lim": cand_limit},
+                ).mappings().all()
+                kw_rows = [dict(r) for r in kw_res]
+        except Exception:
+            kw_rows = []
+
+        if not kw_rows:
+            tokens = re.findall(r"[A-Za-z0-9\-]+", clean_query)
+            terms = [t for t in tokens if len(t) >= 2 and t.lower() not in STOPWORDS] or tokens[:6]
+            if terms:
+                kw_rows = _retrieve_document_topic_chunks(
+                    document_id, terms, limit=cand_limit, min_page=min_page
+                )
+
+    vec_rows: List[Dict[str, Any]] = []
+    q_vecs = _embed_texts([clean_query]) if clean_query else [None]
+    q_vec = q_vecs[0] if q_vecs else None
+    if _HAS_PGVECTOR and q_vec is not None:
+        vec_literal = f"[{','.join(f'{x:.6f}' for x in q_vec)}]"
+        try:
+            with engine.connect() as connection:
+                vec_res = connection.execute(
+                    text("""
+                        SELECT dc.id, dc.chunk_index, dc.page_number,
+                               COALESCE(dc.parent_text, dc.chunk_text, dc.content) AS parent_text,
+                               md.file_name,
+                               (dc.embedding <=> CAST(:q_vec AS vector)) AS dist
+                        FROM document_chunks dc
+                        JOIN material_documents md ON dc.document_id = md.id
+                        WHERE dc.document_id = :doc_id
+                          AND (dc.page_number IS NULL OR dc.page_number >= :min_page)
+                          AND dc.embedding IS NOT NULL
+                        ORDER BY dist ASC
+                        LIMIT :lim
+                    """),
+                    {"doc_id": document_id, "min_page": min_page, "q_vec": vec_literal, "lim": cand_limit},
+                ).mappings().all()
+                vec_rows = [dict(r) for r in vec_res]
+        except Exception:
+            vec_rows = []
+
+    # Reciprocal Rank Fusion (RRF): 1/(60 + rank_vec) + 1/(60 + rank_kw)
+    candidates_by_id: Dict[int, Dict[str, Any]] = {}
+    rrf_scores: Dict[int, float] = {}
+
+    for rank_idx, row in enumerate(vec_rows, start=1):
+        cid = row["id"]
+        candidates_by_id[cid] = row
+        rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (60 + rank_idx))
+
+    for rank_idx, row in enumerate(kw_rows, start=1):
+        cid = row["id"]
+        candidates_by_id[cid] = row
+        rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (60 + rank_idx))
+
+    if not candidates_by_id:
+        fallback = _get_fallback_document_chunks(document_id, limit=top_k, min_page=min_page)
+        return [
+            {
+                **r,
+                "parent_text": r.get("parent_text") or r["content"],
+                "content": r.get("parent_text") or r["content"],
+            }
+            for r in fallback
+        ]
+
+    ranked_ids = sorted(rrf_scores.keys(), key=lambda cid: rrf_scores[cid], reverse=True)
+
+    seen_pages = set()
+    expanded: List[Dict[str, Any]] = []
+    for cid in ranked_ids:
+        row = candidates_by_id[cid]
+        pg = row.get("page_number")
+        if pg is not None and pg in seen_pages:
+            continue
+        if pg is not None:
+            seen_pages.add(pg)
+        p_text = row.get("parent_text") or row.get("content") or ""
+        expanded.append({
+            "id": cid,
+            "chunk_index": row.get("chunk_index", 0),
+            "page_number": pg,
+            "file_name": file_name,
+            "content": p_text,
+            "parent_text": p_text,
+        })
+        if len(expanded) >= top_k:
+            break
+
+    return expanded
+
+
+def _retrieve_document_topic_chunks(
+    document_id: int, terms: List[str], limit: int = 3, min_page: int = 1
+) -> List[Dict[str, Any]]:
+    """Retrieve top relevant chunks strictly filtered by document_id."""
+    clean_terms = [t for t in terms if t]
+    if not clean_terms:
+        return []
+    or_tsquery = " | ".join(clean_terms[:12])
+    like_clauses = " OR ".join([f"dc.content ILIKE :kw_{i}" for i in range(min(len(clean_terms), 10))])
+    params: Dict[str, Any] = {
+        "doc_id": document_id,
+        "or_q": or_tsquery,
+        "lim": limit,
+        "min_page": min_page,
+    }
+    for i, term in enumerate(clean_terms[:10]):
+        params[f"kw_{i}"] = f"%{term}%"
+
+    with engine.connect() as connection:
+        result = connection.execute(
+            text(f"""
+                SELECT dc.id, dc.chunk_index, dc.page_number, dc.content, md.file_name,
+                       ts_rank_cd(
+                           to_tsvector('english', dc.content),
+                           to_tsquery('english', :or_q)
+                       ) AS rank
+                FROM document_chunks dc
+                JOIN material_documents md ON dc.document_id = md.id
+                WHERE dc.document_id = :doc_id
+                  AND (dc.page_number IS NULL OR dc.page_number >= :min_page)
+                  AND (
+                      to_tsvector('english', dc.content) @@ to_tsquery('english', :or_q)
+                      OR ({like_clauses})
+                  )
+                ORDER BY rank DESC, dc.page_number ASC NULLS LAST, dc.chunk_index ASC
+                LIMIT :lim
+            """),
+            params,
+        )
+        rows = [dict(row) for row in result.mappings().all()]
+
+    if not rows and min_page > 1:
+        return _retrieve_document_topic_chunks(document_id, clean_terms, limit=limit, min_page=1)
+    return rows
+
+
+def _pack_chunks(chunks: List[Dict[str, Any]], max_chars: int) -> List[Dict[str, Any]]:
+    selected: List[Dict[str, Any]] = []
+    total_chars = 0
+    for chunk in chunks:
+        c_len = len(chunk["content"])
+        if total_chars >= max_chars:
+            break
+        if selected and total_chars + c_len > max_chars:
+            remaining = max_chars - total_chars
+            if remaining >= 250:
+                trimmed = dict(chunk)
+                trimmed["content"] = chunk["content"][:remaining]
+                selected.append(trimmed)
+                total_chars += len(trimmed["content"])
+            break
+        selected.append(chunk)
+        total_chars += c_len
+    return selected
+
+
+def _select_chunks_for_summary(
+    document_id: int, page_count: Optional[int], max_chars: int = SUMMARY_MAX_CHARS
+) -> List[Dict[str, Any]]:
+    min_page = 3 if (page_count or 0) > 20 else 1
+    summary_terms = [
+        "steel", "alloy", "grade", "carbon", "tensile", "yield",
+        "strength", "hardness", "heat", "treatment", "microstructure", "standard",
+    ]
+    by_id: Dict[int, Dict[str, Any]] = {}
+    for c in _retrieve_document_topic_chunks(document_id, summary_terms, limit=6, min_page=min_page):
+        by_id[c["id"]] = c
+
+    if len(by_id) < 6:
+        for c in _get_fallback_document_chunks(document_id, limit=6, min_page=min_page):
+            if c["id"] not in by_id:
+                by_id[c["id"]] = c
+            if len(by_id) >= 6:
+                break
+
+    ordered = sorted(
+        by_id.values(),
+        key=lambda c: (c["page_number"] if c["page_number"] is not None else 10**9, c["chunk_index"], c["id"]),
+    )
+    return _pack_chunks(ordered[:6], max_chars=max_chars)
+
+
+def _select_chunks_for_report(
+    document_id: int,
+    page_count: Optional[int],
+    topic: Optional[str] = None,
+    max_chars: int = REPORT_MAX_CHARS,
+) -> List[Dict[str, Any]]:
+    min_page = 3 if (page_count or 0) > 20 else 1
+    topic_queries = [
+        (["grade", "alloy", "specification", "ASTM", "AISI", "SAE", "DIN", "ISO", "standard"], 2),
+        (["chemical", "composition", "carbon", "manganese", "silicon", "chromium", "nickel", "molybdenum"], 3),
+        (["mechanical", "tensile", "yield", "elongation", "hardness", "impact", "modulus", "MPa", "ksi"], 3),
+        (["heat", "treatment", "anneal", "quench", "temper", "normalizing", "austenitizing", "cooling"], 2),
+    ]
+
+    by_id: Dict[int, Dict[str, Any]] = {}
+    topic_ids: List[int] = []
+    if topic and topic.strip():
+        tokens = re.findall(r"[A-Za-z0-9\-]+", topic)
+        topic_terms = [t for t in tokens if len(t) >= 2 and t.lower() not in STOPWORDS] or [topic.strip()]
+        for c in _retrieve_document_topic_chunks(document_id, topic_terms, limit=5, min_page=min_page):
+            if c["id"] not in by_id:
+                topic_ids.append(c["id"])
+            by_id[c["id"]] = c
+
+    for terms, lim in topic_queries:
+        for c in _retrieve_document_topic_chunks(document_id, terms, limit=lim, min_page=min_page):
+            if c["id"] not in by_id:
+                by_id[c["id"]] = c
+
+    if not by_id:
+        for c in _get_fallback_document_chunks(document_id, limit=5, min_page=min_page):
+            by_id[c["id"]] = c
+
+    if topic_ids:
+        topic_set = set(topic_ids)
+        prioritized = sorted(
+            [c for cid, c in by_id.items() if cid in topic_set],
+            key=lambda c: (c["page_number"] if c["page_number"] is not None else 10**9, c["chunk_index"], c["id"]),
+        )
+        secondary = sorted(
+            [c for cid, c in by_id.items() if cid not in topic_set],
+            key=lambda c: (c["page_number"] if c["page_number"] is not None else 10**9, c["chunk_index"], c["id"]),
+        )
+        return _pack_chunks(prioritized + secondary, max_chars=max_chars)
+
+    ordered = sorted(
+        by_id.values(),
+        key=lambda c: (c["page_number"] if c["page_number"] is not None else 10**9, c["chunk_index"], c["id"]),
+    )
+    return _pack_chunks(ordered, max_chars=max_chars)
+
+
+def _format_chunks_context(chunks: List[Dict[str, Any]]) -> str:
+    return "\n\n".join(
+        f"[Page {c['page_number'] if c['page_number'] is not None else '?'} | Chunk {c['chunk_index']}]\n{c['content']}"
+        for c in chunks
+    )
+
+
+def _call_ollama_chat(
+    model: str,
+    messages: List[Dict[str, str]],
+    format_schema: Optional[Any] = None,
+    temperature: float = 0.15,
+    num_ctx: int = 2560,
+    num_predict: int = 800,
+    repeat_penalty: Optional[float] = None,
+    top_k: Optional[int] = None,
+) -> str:
+    options: Dict[str, Any] = {
+        "temperature": temperature,
+        "num_ctx": num_ctx,
+        "num_predict": num_predict,
+    }
+    if repeat_penalty is not None:
+        options["repeat_penalty"] = repeat_penalty
+    if top_k is not None:
+        options["top_k"] = top_k
+    payload: Dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        "options": options,
+    }
+    if format_schema is not None:
+        payload["format"] = format_schema
+
+    try:
+        with httpx.Client(timeout=OLLAMA_TIMEOUT_SECONDS) as client:
+            resp = client.post(f"{OLLAMA_HOST}/api/chat", json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            return data.get("message", {}).get("content", "")
+    except httpx.TimeoutException as exc:
+        raise HTTPException(
+            status_code=504,
+            detail=f"Local Ollama timed out after {int(OLLAMA_TIMEOUT_SECONDS)}s: {exc}",
+        )
+    except httpx.RequestError as exc:
+        raise HTTPException(status_code=503, detail=f"Failed to reach local Ollama: {exc}")
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Ollama returned HTTP {exc.response.status_code}: {exc.response.text}",
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Ollama inference error: {exc}")
 
 
 @app.get("/")
@@ -205,6 +2274,7 @@ async def upload_pdf(file: UploadFile = File(...)):
         with open(file_path, "wb") as output:
             output.write(file_data)
 
+        _ensure_chunk_schema()
         pdf_data = extract_pdf_text(str(file_path))
 
         with engine.begin() as connection:
@@ -226,25 +2296,7 @@ async def upload_pdf(file: UploadFile = File(...)):
                 },
             ).scalar_one()
 
-            total_chunks = 0
-            for page in pdf_data["pages"]:
-                chunks = create_chunks(page["content"])
-                for chunk in chunks:
-                    connection.execute(
-                        text("""
-                            INSERT INTO document_chunks
-                            (document_id, chunk_index, page_number, content)
-                            VALUES
-                            (:document_id, :chunk_index, :page_number, :content)
-                        """),
-                        {
-                            "document_id": document_id,
-                            "chunk_index": total_chunks,
-                            "page_number": page["page_number"],
-                            "content": chunk,
-                        },
-                    )
-                    total_chunks += 1
+            total_chunks = _store_document_chunks(connection, document_id, pdf_data["pages"])
 
         return {
             "message": "PDF uploaded and processed successfully",
@@ -252,6 +2304,7 @@ async def upload_pdf(file: UploadFile = File(...)):
             "filename": safe_name,
             "total_pages": pdf_data["total_pages"],
             "total_chunks": total_chunks,
+            "parser": pdf_data.get("parser", "docling"),
         }
 
     except Exception as error:
@@ -268,11 +2321,1231 @@ def get_documents():
             text("""
                 SELECT id, file_name, page_count, processing_status, uploaded_at
                 FROM material_documents
-                ORDER BY id DESC
+                ORDER BY uploaded_at DESC, id DESC
             """)
         )
         documents = [dict(row) for row in result.mappings().all()]
     return {"documents": documents}
+
+
+def _strip_hallucinated_references(text_val: str) -> str:
+    """Strip any trailing References bibliography section if emitted by the model."""
+    if not text_val:
+        return ""
+    cleaned = re.sub(
+        r"\n+(?:#{1,4}\s*|\*{0,2})References\s*:?\*{0,2}\s*\n[\s\S]*$",
+        "",
+        text_val,
+        flags=re.IGNORECASE,
+    )
+    return cleaned.strip()
+
+
+@app.post("/documents/{document_id}/summarize")
+def summarize_document(document_id: int):
+    try:
+        doc = _get_document_or_404(document_id)
+        all_chunks = _fetch_all_document_chunks_ordered(document_id)
+        if not all_chunks:
+            raise HTTPException(status_code=404, detail="No text chunks found for this document")
+
+        status = get_local_ollama_status()
+        if not status["running"]:
+            raise HTTPException(status_code=503, detail="Local Ollama is not running on 127.0.0.1:11434.")
+
+        # (a) Page 1 Scope & Designation chunk
+        p1_chunks = [c for c in all_chunks if c.get("page_number") == 1][:1]
+        if not p1_chunks:
+            p1_chunks = all_chunks[:1]
+
+        # (b) Heat Treatment / General Requirements chunk (prefer Page 2 or clause prose over raw continuation tables)
+        p1_ids = {c["id"] for c in p1_chunks}
+        ht_keywords = ("heat treatment", "5.2", "6.2", "anneal", "1900", "1040", "surface", "6.1.7", "certification", "16.")
+        ht_scored: List[tuple[int, Dict[str, Any]]] = []
+        for ch in all_chunks:
+            if ch["id"] in p1_ids:
+                continue
+            low = (ch.get("content") or "").lower()
+            hits = sum(2 for kw in ht_keywords if kw in low)
+            if "continued" in low and ". . ." in low:
+                hits -= 4
+            if hits > 0:
+                ht_scored.append((hits, ch))
+        ht_scored.sort(key=lambda pair: (-pair[0], pair[1].get("page_number") or 10**9, pair[1]["id"]))
+        ht_chunks = [ht_scored[0][1]] if ht_scored else []
+
+        # (c) Up to 2 clean Markdown table summaries for Chemical and Mechanical requirements
+        table_md_blocks: List[str] = []
+        table_pages: set[int] = set()
+        pdf_path_str = str(doc.get("file_path") or "")
+        if pdf_path_str and Path(pdf_path_str).is_file():
+            try:
+                det_specs = _extract_grade_specs_by_coords(pdf_path_str, target_grade="")
+                g_label = det_specs.get("matched_grade") or "Representative Grade"
+                if det_specs.get("matched_uns"):
+                    g_label = f"{g_label} (UNS {det_specs['matched_uns']})"
+                chem_rows = det_specs.get("chemical_composition") or []
+                if chem_rows:
+                    c_pg = chem_rows[0].get("source_page") or 0
+                    if c_pg:
+                        table_pages.add(int(c_pg))
+                    lines = [
+                        f"[Clean Chemical Composition Table — {g_label}, Page {c_pg}]",
+                        "| Element | Min (%) | Max (%) |",
+                        "|---|---|---|",
+                    ]
+                    for r in chem_rows:
+                        lines.append(f"| {r['element']} | {r['min_val']} | {r['max_val']} |")
+                    table_md_blocks.append("\n".join(lines))
+                mech_rows = det_specs.get("mechanical_properties") or []
+                if mech_rows:
+                    m_pg = mech_rows[0].get("source_page") or 0
+                    if m_pg:
+                        table_pages.add(int(m_pg))
+                    lines = [
+                        f"[Clean Mechanical Properties Table — {g_label}, Page {m_pg}]",
+                        "| Property | Minimum | Maximum |",
+                        "|---|---|---|",
+                    ]
+                    for r in mech_rows:
+                        lines.append(f"| {r['property_name']} | {r['min_val']} | {r['max_val']} |")
+                    table_md_blocks.append("\n".join(lines))
+            except Exception as exc:
+                print(f"[Summarize] Deterministic table summary warning: {exc}")
+
+        selected_map: Dict[int, Dict[str, Any]] = {c["id"]: c for c in (p1_chunks + ht_chunks)}
+        if not table_md_blocks:
+            # Fallback to up to 2 markdown table chunks if PDF coordinate table is unavailable
+            tbl_cands = [c for c in all_chunks if c["id"] not in selected_map and "|" in (c.get("content") or "")]
+            for tc in tbl_cands[:2]:
+                selected_map[tc["id"]] = tc
+                table_md_blocks.append(f"[Page {tc.get('page_number')}]\n{tc['content'][:1400]}")
+        else:
+            for ch in all_chunks:
+                if ch.get("page_number") in table_pages and ch["id"] not in selected_map:
+                    selected_map[ch["id"]] = ch
+                    break
+
+        selected_chunks = sorted(
+            selected_map.values(),
+            key=lambda c: (c["page_number"] if c["page_number"] is not None else 10**9, c.get("chunk_index", 0), c["id"]),
+        )
+
+        p1_ctx = _format_chunks_context(p1_chunks)[:1200]
+        ht_ctx = ""
+        if ht_chunks:
+            ht_raw = ht_chunks[0].get("content") or ""
+            ht_pg = ht_chunks[0].get("page_number") or 0
+            m_ht = re.search(r"(?:5\.2|6\.2|heat\s+treatment|anneal|6\.1\.7|16\.\s*certif)", ht_raw, re.IGNORECASE)
+            if m_ht and len(ht_raw) > 1200:
+                start = max(0, m_ht.start() - 120)
+                ht_ctx = f"[Page {ht_pg}]\n{ht_raw[start:start + 1150]}"
+            else:
+                ht_ctx = _format_chunks_context(ht_chunks)[:1200]
+        prose_ctx = "\n\n".join(part for part in (p1_ctx, ht_ctx) if part)
+        table_ctx = "\n\n".join(table_md_blocks[:2])[:1800]
+        context_text = f"{prose_ctx}\n\n{table_ctx}".strip()
+
+        system_prompt = (
+            "You are a strict technical specification extractor. "
+            "Summarize ONLY what is explicitly stated in the provided CONTEXT. "
+            "Never guess element names for numbers unless they appear in a clearly aligned Markdown table row, "
+            "never invent heat-treatment states like 'as-rolled' or 'as-tempered', and never repeat sentences or bullet points. "
+            "Do NOT use outside knowledge, do NOT invent edition years, applications, or 'References' sections, "
+            "and do NOT emit inline bracketed index spam like '[Page 4] [1]', '[1]', '[2]', or '[27' "
+            "(the UI already displays clickable Page References chips from the returned sources metadata). "
+            "Organize the summary using these Markdown headings (omit any item not present in CONTEXT):\n"
+            "## Material & Alloy Grades\n"
+            "## Key Chemical & Mechanical Properties\n"
+            "## Heat Treatment & Testing Standards\n"
+            "## Engineering Highlights"
+        )
+
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": (
+                    f"Document: {doc['file_name']}\n\n"
+                    f"CONTEXT:\n{context_text}\n\n"
+                    "Provide a concise, strictly grounded summary with zero repeated sentences and no bracketed citation spam."
+                ),
+            },
+        ]
+
+        raw_summary = _call_ollama_chat(
+            model=status["active_model"],
+            messages=messages,
+            temperature=0.0,
+            num_ctx=3072,
+            num_predict=650,
+            repeat_penalty=1.25,
+            top_k=20,
+        )
+        # Strip any residual bracketed index spam like [Page 4] [1] or dangling [27
+        cleaned_summary = re.sub(r"\s*\[Page\s*\d+\](?:\s*\[\d+\])*|\s*\[\d+\]|\s*\[\d+$", "", raw_summary, flags=re.IGNORECASE).strip()
+        summary_text = _strip_hallucinated_references(cleaned_summary)
+
+        sources = [
+            {
+                "id": c["id"],
+                "file_name": doc["file_name"],
+                "page_number": c["page_number"],
+                "content": c["content"][:850],
+            }
+            for c in selected_chunks
+        ]
+
+        return {
+            "document_id": doc["id"],
+            "file_name": doc["file_name"],
+            "summary": summary_text,
+            "sources": sources,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Summarization failed: {exc}")
+
+
+VALID_CHEMICAL_ELEMENTS = {
+    "c", "si", "mn", "p", "s", "cr", "ni", "mo", "v", "ti", "al", "cu", "fe", "w", "co", "nb", "b", "n",
+    "sn", "pb", "zn", "mg", "zr", "ta", "be", "ce", "la", "as", "sb", "bi", "se", "te", "ca", "o", "h",
+    "carbon", "silicon", "manganese", "phosphorus", "phosphorous", "sulfur", "sulphur", "chromium",
+    "nickel", "molybdenum", "vanadium", "titanium", "aluminum", "aluminium", "copper", "iron",
+    "tungsten", "cobalt", "niobium", "columbium", "boron", "nitrogen", "tin", "lead", "zinc",
+    "magnesium", "zirconium", "tantalum", "beryllium", "cerium", "lanthanum", "calcium", "oxygen", "hydrogen",
+}
+
+VALID_MECHANICAL_UNITS = {
+    "mpa", "kpa", "gpa", "pa", "ksi", "psi", "n/mm2", "n/mm²",
+    "hb", "hbs", "hbw", "hrc", "hrb", "hra", "hv", "hs",
+    "%", "percent", "j", "kj", "ft-lb", "ft-lbs", "ft·lb",
+    "w/m.k", "w/mk", "w/m·k", "w/(m·k)", "w/m-k",
+    "g/cm3", "g/cm³", "kg/m3", "kg/m³", "j/kg.k", "j/kg·k",
+    "10^-6/k", "µm/m·k", "um/m.k",
+}
+
+ALGEBRA_VAR_RE = re.compile(r"^(?:[a-zA-Z]_[a-zA-Z0-9]+|[a-zA-Z]\s*=.*|[tTdDqQvV])$")
+
+
+def _is_valid_chemical_row(item: ChemicalCompositionItem) -> bool:
+    elem = (item.element or "").strip()
+    if not elem:
+        return False
+    tokens = re.findall(r"[A-Za-z]+", elem.lower())
+    if not any(tok in VALID_CHEMICAL_ELEMENTS for tok in tokens):
+        return False
+    has_numeric = bool(re.search(r"\d", item.min_val or "") or re.search(r"\d", item.max_val or ""))
+    return has_numeric
+
+
+def _is_valid_mechanical_row(item: MechanicalPropertyItem) -> bool:
+    prop = (item.property_name or "").strip()
+    unit_raw = (item.unit or "").strip().lower().replace(" ", "")
+    min_v = (item.min_val or "").strip()
+    max_v = (item.max_val or "").strip()
+
+    if not prop or ALGEBRA_VAR_RE.match(prop):
+        return False
+    if "=" in prop or "=" in min_v or "=" in max_v:
+        return False
+    if not (re.search(r"\d", min_v) or re.search(r"\d", max_v)):
+        return False
+    if unit_raw not in VALID_MECHANICAL_UNITS:
+        return False
+    return True
+
+
+def _filter_extracted_report_tables(report_obj: ReportSchema) -> None:
+    report_obj.chemical_composition = [
+        row for row in report_obj.chemical_composition if _is_valid_chemical_row(row)
+    ]
+    report_obj.mechanical_properties = [
+        row for row in report_obj.mechanical_properties if _is_valid_mechanical_row(row)
+    ]
+
+
+def _strip_json_fences(raw_text: str) -> str:
+    clean = (raw_text or "").strip()
+    if clean.startswith("```"):
+        clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", clean, flags=re.DOTALL).strip()
+    return clean
+
+
+def _repair_truncated_json(raw_str: str) -> str:
+    """Repair truncated JSON from Ollama by closing unclosed strings, brackets, and braces."""
+    clean = _strip_json_fences(raw_str)
+    first_brace = clean.find("{")
+    if first_brace > 0:
+        clean = clean[first_brace:]
+    if not clean:
+        return "{}"
+
+    try:
+        json.loads(clean)
+        return clean
+    except Exception:
+        pass
+
+    # Remove dangling backslash if truncated mid-escape
+    if clean.endswith("\\"):
+        clean = clean[:-1]
+
+    in_string = False
+    escape = False
+    stack: List[str] = []
+    for ch in clean:
+        if escape:
+            escape = False
+            continue
+        if ch == "\\" and in_string:
+            escape = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if not in_string:
+            if ch in "{[":
+                stack.append(ch)
+            elif ch == "}" and stack and stack[-1] == "{":
+                stack.pop()
+            elif ch == "]" and stack and stack[-1] == "[":
+                stack.pop()
+
+    repaired = clean
+    if in_string:
+        repaired += '"'
+
+    # Trim trailing incomplete key or colon/comma outside strings
+    repaired = re.sub(r",\s*\"[^\"]*\"\s*:\s*$", "", repaired)
+    repaired = re.sub(r",\s*\"[^\"]*\"\s*$", "", repaired)
+    repaired = re.sub(r"[:,]\s*$", "", repaired)
+
+    # Re-compute open brackets/braces on the trimmed string
+    in_string = False
+    escape = False
+    stack = []
+    for ch in repaired:
+        if escape:
+            escape = False
+            continue
+        if ch == "\\" and in_string:
+            escape = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if not in_string:
+            if ch in "{[":
+                stack.append(ch)
+            elif ch == "}" and stack and stack[-1] == "{":
+                stack.pop()
+            elif ch == "]" and stack and stack[-1] == "[":
+                stack.pop()
+
+    for opener in reversed(stack):
+        repaired += "}" if opener == "{" else "]"
+
+    try:
+        json.loads(repaired)
+        return repaired
+    except Exception:
+        return _extract_complete_array_json(clean) or repaired
+
+
+def _extract_complete_array_json(clean: str) -> str:
+    """Extract only complete JSON objects inside top-level arrays via brace matching."""
+    extracted: Dict[str, Any] = {}
+    for array_key in (
+        "metallurgical_properties",
+        "equivalent_specifications",
+        "chemical_composition",
+        "mechanical_properties",
+        "equivalent_header_specs",
+    ):
+        m = re.search(rf'"{array_key}"\s*:\s*\[', clean)
+        if not m:
+            continue
+        arr_items: List[Dict[str, Any]] = []
+        pos = m.end()
+        while pos < len(clean):
+            obj_start = clean.find("{", pos)
+            if obj_start == -1:
+                break
+            next_close = clean.find("]", pos)
+            if next_close != -1 and next_close < obj_start:
+                break
+            depth = 0
+            in_s = False
+            esc = False
+            obj_end = -1
+            for idx in range(obj_start, len(clean)):
+                c = clean[idx]
+                if esc:
+                    esc = False
+                    continue
+                if c == "\\" and in_s:
+                    esc = True
+                    continue
+                if c == '"':
+                    in_s = not in_s
+                    continue
+                if not in_s:
+                    if c == "{":
+                        depth += 1
+                    elif c == "}":
+                        depth -= 1
+                        if depth == 0:
+                            obj_end = idx
+                            break
+            if obj_end == -1:
+                break
+            try:
+                arr_items.append(json.loads(clean[obj_start : obj_end + 1]))
+            except Exception:
+                pass
+            pos = obj_end + 1
+        if arr_items:
+            extracted[array_key] = arr_items
+    return json.dumps(extracted) if extracted else ""
+
+
+def _validate_part_with_repair(schema_cls, raw_str: str):
+    repaired = _repair_truncated_json(raw_str)
+    try:
+        return schema_cls.model_validate_json(repaired)
+    except Exception:
+        partial_json = _extract_complete_array_json(_strip_json_fences(raw_str))
+        if partial_json:
+            return schema_cls.model_validate_json(partial_json)
+        raise
+
+
+def _default_metallurgical_fallback() -> List[MetallurgicalPropertyItem]:
+    defaults = [
+        ("5.1", "Austenite grain size"),
+        ("5.2", "Inclusion rating"),
+        ("5.3", "Microstructure"),
+        ("5.4", "Freedom from defects"),
+        ("5.5", "Depth of decarburization"),
+        ("5.6", "Heat treatment condition as supplied"),
+        ("5.7", "Surface condition"),
+        ("5.8", "Test certificate"),
+    ]
+    return [
+        MetallurgicalPropertyItem(
+            clause=c,
+            parameter=p,
+            requirement="Not specified in source document",
+            source_page=0,
+        )
+        for c, p in defaults
+    ]
+
+
+def _score_chunk_keywords(chunk: Dict[str, Any], keywords: List[str], topic: str = "") -> int:
+    text_low = (chunk.get("content") or "").lower()
+    score = sum(2 for kw in keywords if kw in text_low)
+    if "|" in text_low:
+        score += 3
+    if topic:
+        for tok in re.findall(r"[A-Za-z0-9\-]+", topic.lower()):
+            if len(tok) >= 2 and tok in text_low:
+                score += 4
+    return score
+
+
+def _fetch_all_document_chunks_ordered(document_id: int) -> List[Dict[str, Any]]:
+    with engine.connect() as connection:
+        rows = connection.execute(
+            text("""
+                SELECT dc.id, dc.chunk_index, dc.page_number,
+                       COALESCE(dc.chunk_text, dc.content) AS content,
+                       COALESCE(dc.parent_text, dc.chunk_text, dc.content) AS parent_text,
+                       md.file_name
+                FROM document_chunks dc
+                JOIN material_documents md ON dc.document_id = md.id
+                WHERE dc.document_id = :doc_id
+                ORDER BY dc.page_number ASC NULLS LAST, dc.id ASC
+            """),
+            {"doc_id": document_id},
+        ).mappings().all()
+    return [dict(r) for r in rows]
+
+
+def _compact_table_chunk(
+    chunk_text: str,
+    topic: str = "",
+    max_table_chars: int = 1800,
+    include_elongation_footer: bool = False,
+) -> str:
+    """Keep table headers + topic/flagship rows (and optional elongation footers) within max_table_chars."""
+    if not chunk_text or len(chunk_text) <= max_table_chars or "|" not in chunk_text:
+        return chunk_text
+
+    lines = chunk_text.splitlines()
+    prefix_lines: List[str] = []
+    table_lines: List[str] = []
+    footer_lines: List[str] = []
+    seen_table = False
+    in_table = False
+    for ln in lines:
+        s = ln.lstrip()
+        is_tbl = s.startswith("|") and "|" in s[1:]
+        if is_tbl:
+            seen_table = True
+            in_table = True
+            table_lines.append(ln)
+        elif not seen_table:
+            prefix_lines.append(ln)
+        else:
+            in_table = False
+            footer_lines.append(ln)
+
+    if len(table_lines) <= 3:
+        return chunk_text[:max_table_chars]
+
+    if len(table_lines) >= 2 and re.match(r"^\s*\|[\s:\-\|]+\|\s*$", table_lines[1]):
+        header_rows = table_lines[:2]
+        body_rows = table_lines[2:]
+    else:
+        header_rows = table_lines[:1]
+        body_rows = table_lines[1:]
+
+    selected_body: List[str] = []
+    if topic and topic.strip():
+        toks = [t.lower() for t in re.findall(r"[A-Za-z0-9\-]+", topic) if len(t) >= 2]
+        selected_body = [r for r in body_rows if any(tok in r.lower() for tok in toks)]
+    else:
+        flagship_toks = ("tp304", "s30400", "tp316", "s31600")
+        selected_body = [r for r in body_rows if any(tok in r.lower() for tok in flagship_toks)]
+
+    if not selected_body:
+        selected_body = body_rows[:5]
+    else:
+        selected_body = selected_body[:6]
+
+    extra_rows: List[str] = []
+    if include_elongation_footer:
+        selected_set = set(selected_body)
+        for r in body_rows:
+            if "elongation" in r.lower() and r not in selected_set:
+                extra_rows.append(r)
+        for fl in footer_lines:
+            if "elongation" in fl.lower() or "note" in fl.lower():
+                extra_rows.append(fl)
+
+    rebuilt = "\n".join(prefix_lines + header_rows + selected_body + extra_rows).strip()
+    if len(rebuilt) > max_table_chars:
+        return rebuilt[:max_table_chars]
+    return rebuilt
+
+
+def _clean_pdf_title_footnotes(text_val: str) -> str:
+    """Remove trailing footnote digits glued to title words (e.g. 'Pipes1' -> 'Pipes')."""
+    if not text_val:
+        return ""
+    cleaned = re.sub(r"\b([A-Za-z]{3,})\d+\b", r"\1", text_val)
+    return " ".join(cleaned.split()).strip()
+
+
+def _extract_pdf_qual_fallbacks(
+    pdf_path: str,
+    all_chunks: List[Dict[str, Any]],
+    matched_grade: str = "",
+    matched_uns: str = "",
+) -> Dict[str, Any]:
+    """Deterministically extract Page 1 scope/title, metallurgical clause snippets, and grounded equivalents."""
+    pages_text: List[tuple[int, str]] = []
+    if pdf_path and Path(pdf_path).is_file():
+        try:
+            with pymupdf.open(pdf_path) as doc:
+                for idx in range(len(doc)):
+                    pages_text.append((idx + 1, doc[idx].get_text("text") or ""))
+        except Exception:
+            pages_text = []
+
+    if not pages_text:
+        by_pg: Dict[int, List[str]] = {}
+        for ch in all_chunks:
+            pg = int(ch.get("page_number") or 1)
+            by_pg.setdefault(pg, []).append(ch.get("content") or "")
+        pages_text = [(pg, "\n".join(parts)) for pg, parts in sorted(by_pg.items())]
+
+    full_text = "\n".join(t for _, t in pages_text)
+    p1_text = pages_text[0][1] if pages_text else ""
+
+    # Clean designation & scope from Page 1
+    designation = ""
+    m_desig = re.search(r"Designation:\s*([^\n]+)", p1_text, re.IGNORECASE)
+    if m_desig:
+        designation = _clean_pdf_title_footnotes(m_desig.group(1))
+    scope_desc = ""
+    m_scope = re.search(r"(1\.1\s+This\s+specification[^\n]*(?:\n[^\n]+){0,3})", p1_text, re.IGNORECASE)
+    if m_scope:
+        scope_desc = _clean_pdf_title_footnotes(m_scope.group(1))
+
+    # Extract relevant clause snippets for Call 2 context & deterministic fallbacks
+    clause_keywords = (
+        "heat treatment", "annealing", "solution annealed", "grain size",
+        "surface", "scale", "workmanship", "tension test", "flattening",
+        "hydrostatic", "nondestructive", "certification", "test report",
+        "supplementary", "asme", "sa-", "uns", "aws",
+    )
+    matched_snippets: List[tuple[int, str]] = []
+    for pg, ptxt in pages_text:
+        paras = [ " ".join(p.split()) for p in re.split(r"\n\s*\n", ptxt) if p.strip() ]
+        for p in paras:
+            low = p.lower()
+            if any(kw in low for kw in clause_keywords):
+                matched_snippets.append((pg, _clean_pdf_title_footnotes(p)))
+
+    def _clean_clause_text(txt: str) -> str:
+        t = (txt or "").replace("ﬁ", "fi").replace("ﬂ", "fl")
+        t = re.sub(r"([A-Za-z]{2,})-\s+([a-z]{2,})", r"\1\2", t)
+        return _clean_pdf_title_footnotes(" ".join(t.split()))
+
+    def _find_clause_snippet(patterns: List[str], max_len: int = 340) -> tuple[str, int]:
+        for pat in patterns:
+            for pg, ptxt in pages_text:
+                clean_p = _clean_clause_text(ptxt)
+                m = re.search(pat, clean_p, re.IGNORECASE)
+                if m:
+                    end_idx = min(len(clean_p), max(m.end() + 80, m.start() + max_len))
+                    snip = clean_p[m.start():end_idx].strip()
+                    last_dot = snip.rfind(". ")
+                    if last_dot >= max(80, m.end() - m.start()):
+                        snip = snip[:last_dot + 1]
+                    if len(snip) >= 12:
+                        return snip, pg
+        return "", 0
+
+    clause_fallbacks: Dict[str, tuple[str, int]] = {}
+    clause_fallbacks["5.1"] = _find_clause_snippet([
+        r"(?:6\.3|11\.3)\s+Grain\s+Size.{0,220}?(?:E\s*112|No\.\s*\d+|tubes|pipes)",
+        r"grain\s+size.{0,180}?(?:ASTM|E\s*112|No\.\s*\d+)",
+    ])
+    clause_fallbacks["5.4"] = _find_clause_snippet([
+        r"14\.\s*Workmanship,\s*Finish,\s*and\s*Appearance.{0,200}",
+        r"12\.1\s+Each\s+pipe\s+shall\s+be\s+subjected\s+to\s+the\s+nondestructive.{0,180}",
+    ])
+    clause_fallbacks["5.6"] = _find_clause_snippet([
+        r"(?:5\.2|6\.2)\s+Heat\s+Treatment.{0,380}?(?:1900|1040|anneal|quench|cool)",
+        r"solution\s+annealed.{0,160}",
+    ], max_len=380)
+    clause_fallbacks["5.7"] = _find_clause_snippet([
+        r"6\.1\.7\s+The\s+pipe\s+shall\s+be\s+free\s+of\s+scale.{0,180}",
+        r"free\s+of\s+scale.{0,160}?(?:pickling|blasting|surface)",
+    ])
+    clause_fallbacks["5.8"] = _find_clause_snippet([
+        r"16\.\s*Certif\w*.{0,220}?A\s*999/A\s*999M",
+        r"(?:4\.1\.9|certification).{0,180}?A\s*999/A\s*999M",
+    ])
+
+    # Grounded equivalents from PDF cross-references
+    grounded_eqs: List[Dict[str, Any]] = []
+    m_asme = re.search(r"ASME\s+Boiler[^\n]*?(SA-\d+)", full_text, re.IGNORECASE) or re.search(r"\b(SA-\d{2,4})\b", full_text)
+    if m_asme:
+        grounded_eqs.append({
+            "country": "USA",
+            "standard_body": "ASME",
+            "grade": m_asme.group(1).upper(),
+            "source_page": 1,
+        })
+    if matched_uns:
+        grounded_eqs.append({
+            "country": "USA",
+            "standard_body": "UNS",
+            "grade": matched_uns.upper(),
+            "source_page": 3 if any(pg == 3 for pg, _ in pages_text) else 1,
+        })
+    m_aws = re.search(r"\bAWS\s+(A5\.\d+)\s*[,:]?\s*(E[A-Z0-9\-]+)", full_text)
+    if m_aws:
+        grounded_eqs.append({
+            "country": "USA",
+            "standard_body": f"AWS {m_aws.group(1)}",
+            "grade": m_aws.group(2),
+            "source_page": 1,
+        })
+
+    # Pack focused <= 3,800 char context for Call 2
+    ctx_parts: List[str] = []
+    used_pages: set[int] = set()
+    total_len = 0
+    if p1_text:
+        p1_snip = _clean_pdf_title_footnotes(p1_text[:950])
+        ctx_parts.append(f"[Page 1 | Scope & Designation]\n{p1_snip}")
+        used_pages.add(1)
+        total_len += len(ctx_parts[-1])
+
+    for pg, snip in matched_snippets:
+        if pg == 1 and snip[:60] in (ctx_parts[0] if ctx_parts else ""):
+            continue
+        block = f"[Page {pg}]\n{snip[:480]}"
+        if total_len + len(block) + 2 > 3800:
+            break
+        ctx_parts.append(block)
+        used_pages.add(pg)
+        total_len += len(block) + 2
+
+    return {
+        "designation": designation,
+        "scope_desc": scope_desc,
+        "clause_fallbacks": clause_fallbacks,
+        "grounded_eqs": grounded_eqs,
+        "ctx_qual": "\n\n".join(ctx_parts)[:3800],
+        "used_pages": used_pages,
+    }
+
+
+@app.post("/documents/{document_id}/report")
+def generate_document_report(
+    document_id: int,
+    payload: Optional[DocumentReportRequest] = Body(default=None),
+):
+    try:
+        status = get_local_ollama_status()
+        if not status["running"]:
+            raise HTTPException(status_code=503, detail="Local Ollama is not running on 127.0.0.1:11434.")
+
+        doc = _get_document_or_404(document_id)
+        topic = payload.topic.strip() if payload and payload.topic else ""
+
+        all_chunks = _fetch_all_document_chunks_ordered(document_id)
+        if not all_chunks:
+            raise HTTPException(status_code=404, detail="No text chunks found for this document")
+
+        # --- 1. Deterministic Table Extraction (2. SPECIFICATIONS & 4. MECHANICAL PROPERTIES) ---
+        det_tables: Dict[str, Any] = {
+            "matched_grade": "",
+            "other_grades": [],
+            "chemical_composition": [],
+            "mechanical_properties": [],
+        }
+        pdf_path_str = str(doc.get("file_path") or "")
+        if pdf_path_str and Path(pdf_path_str).is_file():
+            try:
+                t_det = time.perf_counter()
+                det_tables = _extract_grade_specs_by_coords(pdf_path_str, target_grade=topic)
+                print(
+                    f"[Report] Deterministic table parse finished in {time.perf_counter() - t_det:.2f}s "
+                    f"(grade={det_tables['matched_grade'] or 'default'}, "
+                    f"chem={len(det_tables['chemical_composition'])}, mech={len(det_tables['mechanical_properties'])})"
+                )
+            except Exception as exc:
+                print(f"[Report] Deterministic table extraction warning: {exc}")
+
+        # --- 2. Focused LLM Context Selection (<= 3,800 chars) + Deterministic Clause Guardrails ---
+        p1_chunks = [c for c in all_chunks if c.get("page_number") == 1][:2]
+        qual_meta = _extract_pdf_qual_fallbacks(
+            pdf_path_str,
+            all_chunks,
+            matched_grade=det_tables.get("matched_grade") or "",
+            matched_uns=det_tables.get("matched_uns") or "",
+        )
+        qual_keywords = (
+            "scope", "1.1", "asme", "sa-", "heat treatment", "anneal", "quenching",
+            "grain size", "6.3", "austenite", "tension test", "flattening", "hydrostatic",
+            "nondestructive", "11.", "12.", "surface", "scale", "workmanship", "14.", "15.", "16.",
+            "certification", "test report", "supplementary", "s7", "s9", "decarburization", "aws", "uns",
+        )
+        qual_scored: List[tuple[int, Dict[str, Any]]] = []
+        p1_ids = {c["id"] for c in p1_chunks}
+        for ch in all_chunks:
+            if ch["id"] in p1_ids:
+                continue
+            low = (ch.get("content") or "").lower()
+            hits = sum(2 for kw in qual_keywords if kw in low)
+            if "grain size" in low or "6.3" in low:
+                hits += 4
+            if "heat treatment" in low or "anneal" in low:
+                hits += 3
+            if "certification" in low or "16." in low or "4.1.9" in low:
+                hits += 3
+            if hits > 0:
+                qual_scored.append((hits, ch))
+
+        qual_scored.sort(key=lambda pair: (-pair[0], pair[1].get("page_number") or 10**9, pair[1]["id"]))
+        qual_candidates = p1_chunks + [pair[1] for pair in qual_scored]
+        if not qual_candidates:
+            qual_candidates = all_chunks[:4]
+
+        qual_chunks = sorted(
+            _pack_chunks(qual_candidates, max_chars=3800),
+            key=lambda c: (c["page_number"] if c["page_number"] is not None else 10**9, c.get("chunk_index", 0), c["id"]),
+        )
+
+        # Include table source pages & qual pages in selected_chunks for verification & pages_analyzed
+        det_pages = {
+            int(r["source_page"])
+            for r in (det_tables["chemical_composition"] + det_tables["mechanical_properties"])
+            if int(r.get("source_page") or 0) > 0
+        }
+        selected_map: Dict[int, Dict[str, Any]] = {ch["id"]: ch for ch in qual_chunks}
+        for ch in all_chunks:
+            if ch.get("page_number") in (det_pages | qual_meta["used_pages"]) and ch["id"] not in selected_map:
+                selected_map[ch["id"]] = ch
+        selected_chunks = sorted(
+            selected_map.values(),
+            key=lambda c: (c["page_number"] if c["page_number"] is not None else 10**9, c.get("chunk_index", 0), c["id"]),
+        )
+
+        grade_label = det_tables.get("matched_grade") or topic
+        if det_tables.get("matched_uns") and det_tables["matched_uns"] not in grade_label:
+            grade_label = f"{grade_label} (UNS {det_tables['matched_uns']})".strip()
+        topic_line = f"FOCUS TOPIC / GRADE: {grade_label}\n" if grade_label else ""
+        ctx_qual = qual_meta["ctx_qual"] or _format_chunks_context(qual_chunks)[:3800]
+
+        sys_prompt_qual = (
+            "You are a Senior Metallurgical Specification Engineer. "
+            "Extract ONLY factual Scope (1. Scope), Metallurgical Properties (5.1-5.8), and Equivalent Specifications (6. Equivalent Specifications) "
+            "strictly from the provided PDF excerpts. Return ONLY valid JSON with NO extra commentary and NEVER output literal '...' placeholders.\n"
+            "REQUIRED JSON KEYS:\n"
+            "{\n"
+            '  "standard_code": "exact grade, UNS code, and standard designation from PDF, e.g. TP304 (UNS S30400) - ASTM A 312/A 312M - 01a",\n'
+            '  "scope_description": "actual scope sentence from Section 1.1 on Page 1",\n'
+            '  "colour": "—",\n'
+            '  "header_equivalents": [{"spec": "grade or spec", "standard": "standard body"}],\n'
+            '  "composition_footnote": "",\n'
+            '  "metallurgical_properties": [{"clause": "5.1", "parameter": "Austenite grain size", "requirement": "concise factual requirement from PDF or Not specified in source document.", "source_page": 0}],\n'
+            '  "equivalent_specifications": [{"country": "USA", "standard_body": "ASME", "equivalent_grade": "SA-312", "source_page": 1}]\n'
+            "}\n"
+            "STRICT PDF-ONLY RULES:\n"
+            "- NEVER invent clause numbers or output literal '...' in any field.\n"
+            "- NEVER output generic filler in scope_description; use the actual Section 1.1 scope sentence from Page 1.\n"
+            "- Populate metallurgical_properties strictly for clauses '5.1' through '5.8':\n"
+            "  5.1 Austenite grain size, 5.2 Inclusion Rating, 5.3 Microstructure, "
+            "5.4 Freedom from defects, 5.5 Depth of decarburization, "
+            "5.6 Heat treatment condition as supplied, 5.7 Surface condition as supplied, "
+            "5.8 Test Certificate.\n"
+            "  Use 'Not specified in source document.' (source_page: 0) ONLY when no clause exists in the PDF.\n"
+            "- equivalent_specifications: Keep country, standard_body, and equivalent_grade cleanly separated (e.g. USA | ASME | SA-312, USA | UNS | S30400)."
+        )
+        msg_qual = [
+            {"role": "system", "content": sys_prompt_qual},
+            {
+                "role": "user",
+                "content": f"DOCUMENT: {doc['file_name']} ({doc['page_count']} pages)\n{topic_line}\nEXCERPTS:\n{ctx_qual}\n\nExtract JSON.",
+            },
+        ]
+
+        print(f"[Report] Qualitative LLM call starting (context={len(ctx_qual)} chars)...")
+        t_llm = time.perf_counter()
+        raw_qual = _call_ollama_chat(
+            model=status["active_model"],
+            messages=msg_qual,
+            format_schema="json",
+            temperature=0.0,
+            num_ctx=3072,
+            num_predict=1600,
+        )
+        print(f"[Report] Qualitative LLM call finished in {time.perf_counter() - t_llm:.1f}s")
+
+        def _extract_p1_scope() -> str:
+            if not p1_chunks:
+                return ""
+            p1_raw = re.sub(r"\[Page \d+ \| Heading: [^\]]+\]\s*", "", p1_chunks[0].get("content") or "").strip()
+            p1_lines = [ln.strip() for ln in p1_raw.splitlines() if ln.strip() and not ln.strip().startswith("|")]
+            return " ".join(p1_lines[:4])[:450].strip()
+
+        def _normalize_qual_dict(raw_dict: Dict[str, Any]) -> ReportQualitativeSchema:
+            hdrs_raw = raw_dict.get("header_equivalents") or raw_dict.get("equivalent_header_specs") or []
+            norm_hdrs = []
+            for h in hdrs_raw[:5]:
+                if isinstance(h, dict):
+                    norm_hdrs.append(
+                        EquivalentHeaderSpecItem(
+                            spec_code=str(h.get("spec_code") or h.get("spec") or "").strip(),
+                            standard=str(h.get("standard") or "").strip(),
+                        )
+                    )
+            met_raw = raw_dict.get("metallurgical_properties") or []
+            norm_met_by_clause: Dict[str, MetallurgicalPropertyItem] = {}
+
+            def _add_met_entry(c_raw: str, p_raw: str, r_raw: str, sp_raw: int) -> None:
+                m_c = re.match(r"^(5\.[1-8])(?:\b|[:.\-])", c_raw.strip()) or re.match(
+                    r"^(5\.[1-8])(?:\b|[:.\-])", p_raw.strip()
+                )
+                if not m_c:
+                    return
+                ckey = m_c.group(1)
+                req_clean = (r_raw or "").strip() or "Not specified in source document."
+                existing = norm_met_by_clause.get(ckey)
+                if existing is None or (
+                    existing.requirement.lower().startswith("not specified")
+                    and not req_clean.lower().startswith("not specified")
+                ):
+                    norm_met_by_clause[ckey] = MetallurgicalPropertyItem(
+                        clause=ckey,
+                        parameter=p_raw.strip(),
+                        requirement=req_clean,
+                        source_page=int(sp_raw or 0),
+                    )
+
+            if isinstance(met_raw, dict):
+                for ck, rv in met_raw.items():
+                    if isinstance(rv, dict):
+                        _add_met_entry(str(ck), str(rv.get("parameter") or ""), str(rv.get("requirement") or ""), int(rv.get("source_page") or 0))
+                    else:
+                        _add_met_entry(str(ck), "", str(rv or ""), 0)
+            elif isinstance(met_raw, list):
+                for m in met_raw:
+                    if isinstance(m, dict):
+                        _add_met_entry(
+                            str(m.get("clause") or ""),
+                            str(m.get("parameter") or ""),
+                            str(m.get("requirement") or ""),
+                            int(m.get("source_page") or 0),
+                        )
+
+            norm_met = [norm_met_by_clause[k] for k in sorted(norm_met_by_clause.keys())]
+
+            eq_raw = raw_dict.get("equivalent_specifications") or []
+            norm_eq = []
+            for eq in eq_raw:
+                if isinstance(eq, dict):
+                    g_val = str(eq.get("equivalent_grade") or eq.get("grade") or "").strip()
+                    if not g_val or g_val in {"-", "—", "–", "N/A", "n/a"}:
+                        continue
+                    norm_eq.append(
+                        EquivalentSpecificationItem(
+                            country=str(eq.get("country") or "—").strip(),
+                            standard_body=str(eq.get("standard_body") or "—").strip(),
+                            grade=g_val,
+                            source_page=int(eq.get("source_page") or 0),
+                        )
+                    )
+            return ReportQualitativeSchema(
+                scope_description=str(raw_dict.get("scope_description") or ""),
+                material_code=str(raw_dict.get("standard_code") or raw_dict.get("material_code") or "Not specified in source document"),
+                colour_code=str(raw_dict.get("colour") or raw_dict.get("colour_code") or "—"),
+                equivalent_header_specs=norm_hdrs,
+                composition_footnote=str(raw_dict.get("composition_footnote") or ""),
+                metallurgical_properties=norm_met,
+                equivalent_specifications=norm_eq,
+            )
+
+        try:
+            repaired_qual = _repair_truncated_json(raw_qual)
+            qual_obj = _normalize_qual_dict(json.loads(repaired_qual))
+        except Exception as exc:
+            print(f"[Report] Warning: Qualitative JSON validation failed after repair ({exc}); using Page 1 scope & defaults.")
+            qual_obj = ReportQualitativeSchema(
+                scope_description=_extract_p1_scope(),
+                material_code=det_tables["matched_grade"] or "Not specified in source document",
+                metallurgical_properties=_default_metallurgical_fallback(),
+            )
+
+        # Merge deterministic Chemical & Mechanical tables with qualitative LLM output
+        chem_items = [ChemicalCompositionItem(**c) for c in det_tables["chemical_composition"]]
+        mech_items = [MechanicalPropertyItem(**m) for m in det_tables["mechanical_properties"]]
+
+        header_specs = qual_obj.equivalent_header_specs[:5]
+        if not header_specs and det_tables["other_grades"]:
+            desig_label = qual_meta["designation"] or doc["file_name"].replace(".pdf", "")
+            header_specs = [
+                EquivalentHeaderSpecItem(spec_code=g, standard=desig_label)
+                for g in det_tables["other_grades"][:5]
+            ]
+
+        m_grade = (det_tables.get("matched_grade") or "").strip()
+        m_uns = (det_tables.get("matched_uns") or "").strip()
+        resolved_code = _clean_pdf_title_footnotes((qual_obj.material_code or "").strip())
+        if (not resolved_code or resolved_code.lower().startswith("not specified")) and m_grade:
+            resolved_code = m_grade
+        if m_grade:
+            grade_re = re.compile(rf"(?<![A-Za-z0-9]){re.escape(m_grade)}(?![A-Za-z0-9])", re.IGNORECASE)
+            if not grade_re.search(resolved_code):
+                resolved_code = f"{m_grade} — {resolved_code}" if resolved_code and not resolved_code.lower().startswith("not specified") else m_grade
+        if m_uns and m_uns.upper() not in resolved_code.upper():
+            resolved_code = f"{resolved_code} (UNS {m_uns})" if resolved_code else f"UNS {m_uns}"
+        if qual_meta["designation"] and qual_meta["designation"] not in resolved_code and "astm" not in resolved_code.lower():
+            resolved_code = f"{resolved_code} — ASTM {qual_meta['designation']}"
+
+        # Post-Validation Guardrail for Metallurgical Properties (5.1-5.8): ban "...", "", < 4 chars
+        canonical_met_labels = {
+            "5.1": "Austenite grain size",
+            "5.2": "Inclusion Rating",
+            "5.3": "Microstructure",
+            "5.4": "Freedom from defects",
+            "5.5": "Depth of decarburization",
+            "5.6": "Heat treatment condition as supplied",
+            "5.7": "Surface condition as supplied",
+            "5.8": "Test Certificate",
+        }
+        met_by_clause: Dict[str, MetallurgicalPropertyItem] = {}
+        for mp in qual_obj.metallurgical_properties:
+            c_m = re.match(r"^(5\.[1-8])(?:\b|[:.\-])", (mp.clause or "").strip())
+            if not c_m:
+                continue
+            ckey = c_m.group(1)
+            req = _clean_pdf_title_footnotes((mp.requirement or "").strip())
+            is_bad = (not req) or len(req) < 4 or ("..." in req) or (req in {"-", "—", "–"})
+            if is_bad:
+                fb_txt, fb_pg = qual_meta["clause_fallbacks"].get(ckey, ("", 0))
+                req = fb_txt if fb_txt else "Not specified in source document."
+                sp = fb_pg if fb_txt else 0
+            else:
+                sp = int(mp.source_page or 0)
+                if req.lower().startswith("not specified") and ckey in qual_meta["clause_fallbacks"]:
+                    fb_txt, fb_pg = qual_meta["clause_fallbacks"][ckey]
+                    if fb_txt:
+                        req, sp = fb_txt, fb_pg
+            met_by_clause[ckey] = MetallurgicalPropertyItem(
+                clause=ckey,
+                parameter=canonical_met_labels[ckey],
+                requirement=req,
+                source_page=sp,
+            )
+
+        for ckey, cparam in canonical_met_labels.items():
+            if ckey not in met_by_clause:
+                fb_txt, fb_pg = qual_meta["clause_fallbacks"].get(ckey, ("", 0))
+                met_by_clause[ckey] = MetallurgicalPropertyItem(
+                    clause=ckey,
+                    parameter=cparam,
+                    requirement=fb_txt if fb_txt else "Not specified in source document.",
+                    source_page=fb_pg if fb_txt else 0,
+                )
+
+        final_met = [met_by_clause[k] for k in sorted(met_by_clause.keys())]
+
+        # Clean & merge Equivalent Specifications (keep ASME SA-312 separate from ASTM)
+        final_eq: List[EquivalentSpecificationItem] = []
+        seen_eq: set[tuple[str, str]] = set()
+        for eq in qual_obj.equivalent_specifications:
+            sb = (eq.standard_body or "").strip()
+            gr = (eq.grade or "").strip()
+            if not gr or "..." in gr or gr in {"-", "—", "–"}:
+                continue
+            if sb.upper() == "ASTM" and gr.upper().startswith("ASME"):
+                gr = re.sub(r"^ASME\s+", "", gr, flags=re.IGNORECASE).strip()
+                sb = "ASME"
+            key = (sb.lower(), gr.lower())
+            if key not in seen_eq:
+                seen_eq.add(key)
+                final_eq.append(EquivalentSpecificationItem(country=eq.country, standard_body=sb, grade=gr, source_page=eq.source_page))
+        for geq in qual_meta["grounded_eqs"]:
+            key = (geq["standard_body"].lower(), geq["grade"].lower())
+            if key not in seen_eq:
+                seen_eq.add(key)
+                final_eq.append(EquivalentSpecificationItem(**geq))
+
+        clean_scope = _clean_pdf_title_footnotes(qual_obj.scope_description)
+        if (not clean_scope or "..." in clean_scope or len(clean_scope) < 15) and qual_meta["scope_desc"]:
+            clean_scope = qual_meta["scope_desc"]
+
+        report_obj = ReportSchema(
+            scope_description=clean_scope,
+            material_code=resolved_code or "Not specified in source document",
+            colour_code=qual_obj.colour_code,
+            equivalent_header_specs=header_specs,
+            chemical_composition=chem_items,
+            composition_footnote=qual_obj.composition_footnote,
+            mechanical_properties=mech_items,
+            metallurgical_properties=final_met,
+            equivalent_specifications=final_eq,
+        )
+
+        all_pdf_text = "\n".join(c.get("content") or "" for c in all_chunks)
+
+        def _strip_unverified_clauses(text_val: str) -> str:
+            if not text_val:
+                return ""
+            # Remove hallucinated multi-dot clause citations like "See 6.1.1.1" if not in PDF text
+            def _check_clause(m):
+                c_num = m.group(1)
+                return m.group(0) if c_num in all_pdf_text else ""
+
+            cleaned = re.sub(r"(?:See\s+)?(?:Clause\s+)?(\d+(?:\.\d+){2,})", _check_clause, text_val, flags=re.IGNORECASE)
+            if cleaned == text_val:
+                return " ".join(cleaned.split()).strip()
+            return " ".join(cleaned.split()).strip(" ;,")
+
+        scope_clean = (report_obj.scope_description or "").strip()
+        is_generic_scope = (
+            not scope_clean
+            or scope_clean.lower().startswith("this specification summarizes")
+            or scope_clean.lower().rstrip(".") in {
+                "formal supply condition summary",
+                "formal supply condition summary based only on the excerpts",
+            }
+        )
+        if is_generic_scope and p1_chunks:
+            p1_raw = re.sub(r"\[Page \d+ \| Heading: [^\]]+\]\s*", "", p1_chunks[0].get("content") or "").strip()
+            p1_lines = [ln.strip() for ln in p1_raw.splitlines() if ln.strip() and not ln.strip().startswith("|")]
+            extracted_scope = " ".join(p1_lines[:4])[:450].strip()
+            report_obj.scope_description = (
+                extracted_scope
+                or f"Technical supply specification extracted from {doc['file_name']}."
+            )
+        elif not scope_clean:
+            report_obj.scope_description = f"Technical supply specification extracted from {doc['file_name']}."
+        else:
+            report_obj.scope_description = _strip_unverified_clauses(scope_clean)
+
+        report_obj.composition_footnote = _strip_unverified_clauses(report_obj.composition_footnote)
+        report_obj.material_code = report_obj.material_code.strip() or "Not specified in source document"
+        report_obj.colour_code = report_obj.colour_code.strip() or "—"
+        report_obj.equivalent_header_specs = report_obj.equivalent_header_specs[:5]
+        for mp in report_obj.metallurgical_properties:
+            c_match = re.match(r"^(5\.[1-8])(?:\b|[:.\-])", (mp.clause or "").strip()) or re.match(
+                r"^(5\.[1-8])(?:\b|[:.\-])", (mp.parameter or "").strip()
+            )
+            if c_match:
+                mp.clause = c_match.group(1)
+            mp.requirement = _strip_unverified_clauses(mp.requirement) or "Not specified in source document"
+
+        verified_report = _verify_report_against_chunks(
+            document_id,
+            report_obj.model_dump(),
+            retrieved_chunks=selected_chunks,
+        )
+
+        verified_pages = {
+            int(c["page_number"])
+            for c in selected_chunks
+            if c.get("page_number") is not None
+        } | det_pages | qual_meta["used_pages"]
+        for section_key in (
+            "chemical_composition",
+            "mechanical_properties",
+            "metallurgical_properties",
+            "equivalent_specifications",
+        ):
+            for item in verified_report.get(section_key) or []:
+                sp = int(item.get("source_page") or 0)
+                if sp > 0:
+                    verified_pages.add(sp)
+        verified_report["pages_analyzed"] = sorted(verified_pages)
+
+        sources = [
+            {
+                "id": c["id"],
+                "file_name": doc["file_name"],
+                "page_number": c["page_number"],
+            }
+            for c in selected_chunks
+        ]
+
+        return {
+            "document_id": doc["id"],
+            "file_name": doc["file_name"],
+            "page_count": doc["page_count"],
+            "topic": topic,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "report": verified_report,
+            "sources": sources,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Report generation failed: {exc}")
+
+
+@app.get("/documents/{document_id}/file")
+def get_document_file(document_id: int):
+    doc = _get_document_or_404(document_id)
+    file_path = Path(doc.get("file_path") or "")
+    if not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Stored PDF file not found on disk")
+    return FileResponse(
+        path=str(file_path),
+        media_type="application/pdf",
+        filename=doc["file_name"],
+        content_disposition_type="inline",
+    )
+
+
+@app.post("/documents/{document_id}/reindex")
+def reindex_document(document_id: int):
+    try:
+        t_start = time.perf_counter()
+        doc = _get_document_or_404(document_id)
+        file_path = Path(doc.get("file_path") or "")
+        if not file_path.is_file():
+            raise HTTPException(status_code=404, detail="Stored PDF file not found on disk")
+
+        _ensure_chunk_schema()
+        t_parse_start = time.perf_counter()
+        pdf_data = extract_pdf_text(str(file_path))
+        parse_elapsed = time.perf_counter() - t_parse_start
+        print(f"[Reindex] Parsed {pdf_data['total_pages']} pages in {parse_elapsed:.2f}s ({pdf_data.get('parser', 'pymupdf')})")
+
+        t_store_start = time.perf_counter()
+        with engine.begin() as connection:
+            connection.execute(
+                text("DELETE FROM document_chunks WHERE document_id = :doc_id"),
+                {"doc_id": document_id},
+            )
+
+            total_chunks = _store_document_chunks(connection, document_id, pdf_data["pages"])
+
+            connection.execute(
+                text("""
+                    UPDATE material_documents
+                    SET page_count = :page_count,
+                        processing_status = :status
+                    WHERE id = :doc_id
+                """),
+                {
+                    "page_count": pdf_data["total_pages"],
+                    "status": "processed",
+                    "doc_id": document_id,
+                },
+            )
+        store_elapsed = time.perf_counter() - t_store_start
+        total_elapsed = time.perf_counter() - t_start
+        print(f"[Reindex] Stored {total_chunks} chunks (+embeddings) in {store_elapsed:.2f}s (total {total_elapsed:.2f}s)")
+
+        return {
+            "message": "Document re-indexed successfully",
+            "document_id": document_id,
+            "file_name": doc["file_name"],
+            "total_pages": pdf_data["total_pages"],
+            "total_chunks": total_chunks,
+            "parser": pdf_data.get("parser", "pymupdf"),
+            "elapsed_seconds": round(total_elapsed, 2),
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Re-indexing failed: {exc}")
+
+
+@app.post("/documents/{document_id}/report/docx")
+def export_document_report_docx(document_id: int, payload: DocxReportRequest):
+    try:
+        doc = _get_document_or_404(document_id)
+        file_name = doc["file_name"]
+        page_count = doc.get("page_count")
+
+        docx_stream = build_cmti_spec_docx(
+            file_name=file_name,
+            document_id=document_id,
+            page_count=page_count,
+            report_data=payload.report_data,
+        )
+
+        clean_stem = re.sub(r"[^A-Za-z0-9_.\-]+", "_", Path(file_name).stem).strip("_") or f"document_{document_id}"
+        download_name = f"{clean_stem}_Specification_Report.docx"
+
+        return StreamingResponse(
+            docx_stream,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            headers={
+                "Content-Disposition": f'attachment; filename="{download_name}"',
+            },
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"DOCX export failed: {exc}")
 
 
 @app.post("/chat-stream")
@@ -282,7 +3555,10 @@ def chat_or_report_stream(payload: ChatRequest):
         raise HTTPException(400, "Question cannot be empty")
 
     chunk_limit = 4 if payload.mode == "report" else 3
-    matches = retrieve_relevant_chunks(question, limit=chunk_limit)
+    if payload.document_id is not None:
+        matches = retrieve_adaptive_context(payload.document_id, question, top_k=chunk_limit)
+    else:
+        matches = retrieve_relevant_chunks(question, limit=chunk_limit)
 
     status = get_local_ollama_status()
     if not status["running"]:
@@ -296,34 +3572,42 @@ def chat_or_report_stream(payload: ChatRequest):
 
     if payload.mode == "report":
         system_prompt = (
-            "You are a Senior Metallurgical & Structural Engineer. "
-            "Generate a formal Technical Material Specification Report using ONLY the provided SOURCE excerpts. "
-            "Begin by naming the exact source PDF document(s) analyzed. "
+            "You are a strict technical specification extractor. "
+            "Answer ONLY using facts explicitly stated in the provided CONTEXT. "
+            "Never guess element names for numbers unless they appear in a clearly aligned Markdown table row, "
+            "never invent heat-treatment states like 'as-rolled' or 'as-tempered', and never repeat sentences or bullet points. "
+            "Do NOT use outside knowledge, do NOT invent edition years, applications, or 'References' sections, "
+            "and do NOT emit inline bracketed index spam like '[Page 4] [1]', '[1]', or '[27' "
+            "(the UI already displays clickable Page References chips from metadata). "
             "Use these exact Markdown headings:\n"
             "## 1. Executive Summary\n"
             "## 2. Source Document & Grade Identification\n"
             "## 3. Mechanical & Physical Properties Table\n"
             "## 4. Metallurgical & Thermal Behavior\n"
-            "## 5. Engineering Conclusions & Citations\n"
-            "Always cite the exact PDF filename and page number like [Mechanical properties of structural steel.pdf, Page 40]."
+            "## 5. Engineering Conclusions"
         )
         max_tokens = 650
     else:
         system_prompt = (
-            "You are an offline AI Metallurgical & Material Specification Assistant. "
-            "Answer clearly using ONLY the provided SOURCE excerpts. "
-            "Start by stating which PDF document(s) contain the answer, then give exact values/units "
-            "(ksi, MPa, GPa, °C, HV) and cite [Exact PDF Name, Page X] after every key fact."
+            "You are a strict technical specification extractor. "
+            "Answer ONLY using facts explicitly stated in the provided CONTEXT. "
+            "Never guess element names for numbers unless they appear in a clearly aligned Markdown table row, "
+            "never invent heat-treatment states like 'as-rolled' or 'as-tempered', and never repeat sentences or bullet points. "
+            "Do NOT use outside knowledge, do NOT invent edition years, applications, or 'References' sections, "
+            "and do NOT emit inline bracketed index spam like '[Page 4] [1]', '[1]', or '[27' "
+            "(the UI already renders clickable Page References chips from metadata). "
+            "State the exact Document name and give exact values/units from CONTEXT."
         )
-        max_tokens = 450
+        max_tokens = 650
 
+    doc_header = f"Document: {', '.join(matched_files)}" if matched_files else "Document: None"
     messages = [{"role": "system", "content": system_prompt}]
     for msg in (payload.history or [])[-2:]:
         messages.append({"role": msg.role, "content": msg.content})
 
     messages.append({
         "role": "user",
-        "content": f"MATCHED PDF FILES: {', '.join(matched_files) if matched_files else 'None'}\n\nSOURCES:\n{context_blocks}\n\nREQUEST: {question}",
+        "content": f"{doc_header}\n\nCONTEXT:\n{context_blocks}\n\nREQUEST: {question}",
     })
 
     def event_stream():
@@ -339,8 +3623,10 @@ def chat_or_report_stream(payload: ChatRequest):
             "messages": messages,
             "stream": True,
             "options": {
-                "temperature": 0.15,
-                "num_ctx": 2560,
+                "temperature": 0.0,
+                "repeat_penalty": 1.25,
+                "top_k": 20,
+                "num_ctx": 3072,
                 "num_predict": max_tokens,
             },
         }

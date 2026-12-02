@@ -109,3 +109,130 @@ code {
   padding: 4px 8px;
   background: var(--code-bg);
 }
+
+@keyframes cmti-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.btn-spinner {
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #ffffff;
+  border-radius: 50%;
+  animation: cmti-spin 0.7s linear infinite;
+  flex-shrink: 0;
+}
+
+.doc-select-control:focus {
+  border-color: #2563eb !important;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+}
+
+.cmti-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  border: 1px solid #cbd5e1;
+}
+
+.cmti-table th {
+  background-color: #f1f5f9;
+  color: #0f172a;
+  font-weight: 700;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  text-align: left;
+  padding: 10px 12px;
+  border: 1px solid #cbd5e1;
+  border-bottom: 2px solid #94a3b8;
+}
+
+.cmti-table td {
+  padding: 9px 12px;
+  border: 1px solid #e2e8f0;
+  color: #1e293b;
+  vertical-align: top;
+  line-height: 1.5;
+}
+
+.cmti-table tbody tr:nth-child(even) {
+  background-color: #f8fafc;
+}
+
+.cmti-bordered-grid {
+  border: 1.5px solid #334155;
+}
+
+.cmti-bordered-grid th,
+.cmti-bordered-grid td {
+  border: 1px solid #64748b;
+}
+
+@media print {
+  @page {
+    size: auto;
+    margin: 14mm;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+
+  #root {
+    width: 100% !important;
+    max-width: 100% !important;
+    border-inline: none !important;
+    min-height: auto !important;
+    text-align: left !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .has-structured-report .app-chrome {
+    display: none !important;
+  }
+
+  .report-modal-overlay {
+    position: static !important;
+    background: transparent !important;
+    backdrop-filter: none !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    display: block !important;
+  }
+
+  .printable-report-sheet {
+    max-width: 100% !important;
+    max-height: none !important;
+    border: none !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+    overflow: visible !important;
+  }
+
+  .modal-header-sticky {
+    position: static !important;
+    padding: 0 0 12px 0 !important;
+  }
+
+  .modal-body-padded {
+    padding: 12px 0 0 0 !important;
+  }
+
+  table {
+    page-break-inside: auto;
+  }
+
+  tr {
+    page-break-inside: avoid;
+    page-break-after: auto;
+  }
+}

@@ -11,6 +11,9 @@ CREATE TABLE IF NOT EXISTS material_documents (
     uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Enable pgvector if available
+CREATE EXTENSION IF NOT EXISTS vector;
+
 -- 2. Document Chunks
 CREATE TABLE IF NOT EXISTS document_chunks (
     id SERIAL PRIMARY KEY,
@@ -19,6 +22,9 @@ CREATE TABLE IF NOT EXISTS document_chunks (
     chunk_index INTEGER NOT NULL,
     page_number INTEGER,
     content TEXT NOT NULL,
+    chunk_text TEXT,
+    parent_text TEXT,
+    embedding vector(384),
     faiss_id BIGINT UNIQUE,
     metadata JSONB DEFAULT '{}'::jsonb,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -62,6 +68,9 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 -- Indexes for faster retrieval
 CREATE INDEX IF NOT EXISTS idx_chunks_document
 ON document_chunks(document_id);
+
+CREATE INDEX IF NOT EXISTS idx_chunks_chunk_text_fts
+ON document_chunks USING GIN (to_tsvector('english', COALESCE(chunk_text, content)));
 
 CREATE INDEX IF NOT EXISTS idx_properties_document
 ON material_properties(document_id);
