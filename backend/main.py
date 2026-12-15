@@ -3209,6 +3209,31 @@ def _extract_pdf_qual_fallbacks(
     }
 
 
+def _is_plausible_equivalent(target_grade: str, sb: str, eq_g: str) -> bool:
+    """Reject duplex/garbled codes and obvious cross-grade mismatches (e.g. 1.4301 on TP348)."""
+    tg = (target_grade or "").upper()
+    eg = (eq_g or "").strip()
+    if not eg or re.match(r"^S\s+\d{3}$", eg, re.IGNORECASE):
+        return False
+    # Reject duplex/super-duplex codes unless target itself is duplex
+    is_duplex_target = bool(re.search(r"2205|2505|2507|32205|32750|DUPLEX", tg))
+    if not is_duplex_target and re.search(r"\b(?:1\.4410|1\.4460|1\.4462|1\.4501|2505|X2CrNiMoCuN25)\b", eg, re.IGNORECASE):
+        return False
+    # Cross-family mismatch guards for common 300-series austenitic grades
+    family_mismatches = [
+        ("304", r"\b(?:1\.4301|1\.4306|1\.4307|X5CrNi18-10|SUS\s*304|304S\d{2})\b"),
+        ("316", r"\b(?:1\.4401|1\.4404|SUS\s*316|316S\d{2})\b"),
+        ("321", r"\b(?:1\.4541|SUS\s*321|321S\d{2})\b"),
+        ("347", r"\b(?:1\.4550|SUS\s*347|347S\d{2})\b"),
+    ]
+    for fam, pat in family_mismatches:
+        if fam not in tg and re.search(pat, eg, re.IGNORECASE):
+            # Only reject if target is another known 300-series grade
+            if re.search(r"(?:TP|S)?3(?:0[49]|1[067]|21|47|48)", tg):
+                return False
+    return True
+
+
 def _fetch_missing_equivalents_from_web(
     standard_code: str,
     grade: str,
@@ -3304,6 +3329,13 @@ def _fetch_missing_equivalents_from_web(
         # Reject truncated BS/grade codes like '304S' (digits followed only by trailing 'S')
         if re.match(r"^\d{3,4}S$", eq_g, re.IGNORECASE):
             continue
+        # Collapse duplicated prefixes like 'SUS SUS 348' -> 'SUS 348' or 'JIS SUS 348' -> 'SUS 348'
+        eq_g = re.sub(r"\b([A-Z]{2,5})\s+\1\b", r"\1", eq_g, flags=re.IGNORECASE).strip()
+        if sb and eq_g.upper().startswith(f"{sb.upper()} "):
+            eq_g = eq_g[len(sb):].strip()
+        # Reject mismatched/duplex/garbled equivalents for the target grade
+        if not _is_plausible_equivalent(grade, sb, eq_g):
+            continue
         # Never list the primary PDF standard/grade as an external web equivalent
         if "astm" in sb.lower() and (eq_g.lower() == primary_grade_low or "a 312" in eq_g.lower() or "a312" in eq_g.lower()):
             continue
@@ -3311,6 +3343,8 @@ def _fetch_missing_equivalents_from_web(
         if re.search(r"\b\d{3}S\d{2}\b", eq_g, re.IGNORECASE):
             country = "UK"
             sb = "BS"
+        elif sb.upper() == "JIS":
+            country = "Japan"
         elif any(tok in sb.upper() for tok in ("DIN", "WERKSTOFF")) or re.match(
             r"^(?:EN(?:\s*\d*)?|EN\s*/\s*DIN|DIN\s*/\s*EN)$", sb.strip(), re.IGNORECASE
         ):
@@ -3370,6 +3404,56 @@ def generate_document_report(
                 )
             except Exception as exc:
                 print(f"[Report] Deterministic table extraction warning: {exc}")
+
+        # Out-of-document grade guard: never fabricate limits or pull unrelated equivalents if grade is absent
+        if topic and not det_tables.get("matched_grade") and not det_tables.get("mechanical_properties") and not det_tables.get("chemical_composition"):
+            t_pats = _build_grade_patterns(_expand_grade_hint(topic))
+            found_in_chunks = any(
+                p.search(c.get("content") or "")
+                for c in all_chunks
+                for p in t_pats
+            )
+            if t_pats and not found_in_chunks:
+                not_found_report = {
+                    "scope_description": f"Requested grade '{topic}' was not found in {doc['file_name']}.",
+                    "material_code": f"{topic} (Not found in source document)",
+                    "colour_code": "—",
+                    "equivalent_header_specs": [],
+                    "chemical_composition": [],
+                    "composition_footnote": "",
+                    "mechanical_properties": [],
+                    "metallurgical_properties": [
+                        {
+                            "clause": c,
+                            "parameter": p,
+                            "requirement": "Not specified in source document.",
+                            "source_page": 0,
+                            "verification_status": "Check Page",
+                            "source_excerpt": "",
+                        }
+                        for c, p in [
+                            ("5.1", "Austenite grain size"),
+                            ("5.2", "Inclusion Rating"),
+                            ("5.3", "Microstructure"),
+                            ("5.4", "Freedom from defects"),
+                            ("5.5", "Depth of decarburization"),
+                            ("5.6", "Heat treatment condition as supplied"),
+                            ("5.7", "Surface condition as supplied"),
+                            ("5.8", "Test Certificate"),
+                        ]
+                    ],
+                    "equivalent_specifications": [],
+                    "pages_analyzed": [],
+                }
+                return {
+                    "document_id": doc["id"],
+                    "file_name": doc["file_name"],
+                    "page_count": doc["page_count"],
+                    "topic": topic,
+                    "generated_at": datetime.now(timezone.utc).isoformat(),
+                    "report": not_found_report,
+                    "sources": [],
+                }
 
         # --- 2. Diverse Chunk Retrieval (top-8, max 2/page) + Deterministic Clause Guardrails ---
         p1_chunks = [c for c in all_chunks if c.get("page_number") == 1][:2]
@@ -3701,6 +3785,16 @@ def generate_document_report(
         if qual_meta["designation"] and qual_meta["designation"] not in resolved_code and "astm" not in resolved_code.lower():
             resolved_code = f"{resolved_code} — ASTM {qual_meta['designation']}"
         resolved_code = " ".join(resolved_code.replace("|", " ").split()).strip()
+        # Deduplicate repeated '—'-separated segments (e.g. duplicate standard designations)
+        _seen_seg: set[str] = set()
+        _dedup_segs: List[str] = []
+        for _seg in [s.strip() for s in re.split(r"\s*[—–]\s*", resolved_code) if s.strip()]:
+            _sk = re.sub(r"\s+", " ", _seg.lower())
+            if _sk not in _seen_seg:
+                _seen_seg.add(_sk)
+                _dedup_segs.append(_seg)
+        if _dedup_segs:
+            resolved_code = " — ".join(_dedup_segs)
 
         # Post-Validation Guardrail for Metallurgical Properties (5.1-5.8): ban "...", "", < 4 chars
         canonical_met_labels = {
