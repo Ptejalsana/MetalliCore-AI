@@ -116,7 +116,12 @@ export default function App() {
   const [summarizing, setSummarizing] = useState(false);
   const [reindexing, setReindexing] = useState(false);
   const [generatingReport, setGeneratingReport] = useState(false);
+  const [includeWebEnrichment, setIncludeWebEnrichment] = useState(true);
   const [downloadingDocx, setDownloadingDocx] = useState(false);
+  const [docMenuOpen, setDocMenuOpen] = useState(false);
+  const [promptsOpen, setPromptsOpen] = useState(false);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const docDropdownRef = useRef(null);
   const [reportError, setReportError] = useState("");
   const [structuredReport, setStructuredReport] = useState(null);
   const [activeCitation, setActiveCitation] = useState(null);
@@ -320,7 +325,10 @@ export default function App() {
       const res = await fetch(`${API_BASE}/documents/${selectedDocId}/report`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ topic: topicText }),
+        body: JSON.stringify({
+          topic: topicText,
+          include_web_enrichment: includeWebEnrichment,
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || `Server error (${res.status})`);
@@ -538,11 +546,24 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
+  const selectedDoc = documents.find((d) => String(d.id) === String(selectedDocId)) || null;
+  const visibleMessages = messages.length > 1 ? messages.slice(1) : messages;
+
+  useEffect(() => {
+    const handleOutsideClick = (e) => {
+      if (docDropdownRef.current && !docDropdownRef.current.contains(e.target)) {
+        setDocMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleOutsideClick);
+    return () => document.removeEventListener("mousedown", handleOutsideClick);
+  }, []);
+
   return (
     <div className={structuredReport ? "has-structured-report" : ""} style={styles.page}>
       <div className="app-chrome">
       <header style={styles.header}>
-        <div>
+        <div style={styles.headerLeft}>
           <div style={styles.badgeRow}>
             <span style={styles.badge}>100% OFFLINE • AIR-GAPPED RAG</span>
             <span style={styles.subBadge}>LOCAL POSTGRESQL + OLLAMA ({status.model})</span>
@@ -555,9 +576,11 @@ export default function App() {
             <span style={styles.kpiLabel}>API &amp; DATABASE</span>
             <span style={styles.kpiValue}>
               <span
+                className="mc-pulse-dot"
                 style={{
                   ...styles.dot,
                   backgroundColor: status.backend && status.db ? "#10b981" : "#ef4444",
+                  boxShadow: status.backend && status.db ? "0 0 8px rgba(16,185,129,0.7)" : "0 0 8px rgba(239,68,68,0.6)",
                 }}
               />
               {status.backend && status.db ? "Connected" : "Offline"}
@@ -567,9 +590,11 @@ export default function App() {
             <span style={styles.kpiLabel}>LOCAL LLM ENGINE</span>
             <span style={styles.kpiValue}>
               <span
+                className="mc-pulse-dot"
                 style={{
                   ...styles.dot,
                   backgroundColor: status.ollama ? "#10b981" : "#f59e0b",
+                  boxShadow: status.ollama ? "0 0 8px rgba(16,185,129,0.7)" : "0 0 8px rgba(245,158,11,0.6)",
                 }}
               />
               {status.ollama ? "Ollama Ready" : "Not Running"}
@@ -578,6 +603,7 @@ export default function App() {
           <div style={styles.kpiCard}>
             <span style={styles.kpiLabel}>INDEXED CORPUS</span>
             <span style={styles.kpiValue}>
+              <span className="mc-pulse-dot" style={{ ...styles.dot, backgroundColor: "#38bdf8" }} />
               {documents.length} PDFs ({totalPages} pp.)
             </span>
           </div>
@@ -603,7 +629,7 @@ export default function App() {
             <h2 style={styles.cardTitle}>1. Ingest Specification PDF</h2>
             <p style={styles.cardSub}>Local extraction &amp; PostgreSQL indexing</p>
             <form onSubmit={handleUpload} style={styles.uploadForm}>
-              <label style={styles.dropzone}>
+              <label className="mc-dropzone" style={styles.dropzone}>
                 <input
                   type="file"
                   accept=".pdf"
@@ -611,11 +637,12 @@ export default function App() {
                   style={{ display: "none" }}
                 />
                 <span style={styles.dropText}>
-                  {file ? `Selected: ${file.name}` : "+ Select Metallurgy / Steel PDF"}
+                  {file ? `Selected: ${file.name}` : "+ Drop or Select Metallurgy PDF"}
                 </span>
               </label>
               <button
                 type="submit"
+                className="mc-primary-btn"
                 disabled={!file || uploading}
                 style={{ ...styles.primaryBtn, opacity: !file || uploading ? 0.5 : 1 }}
               >
@@ -632,18 +659,86 @@ export default function App() {
             {documents.length === 0 ? (
               <p style={styles.muted}>No PDFs indexed yet.</p>
             ) : (
-              <div style={styles.docList}>
-                {documents.map((doc) => (
-                  <div key={doc.id} style={styles.docItem}>
-                    <div style={styles.docName} title={doc.file_name}>
-                      {doc.file_name}
-                    </div>
-                    <div style={styles.docMeta}>
-                      <span>{doc.page_count} pages</span>
-                      <span style={styles.statusTag}>{doc.processing_status}</span>
-                    </div>
+              <div ref={docDropdownRef} style={styles.dropdownWrap}>
+                <button
+                  type="button"
+                  className="mc-dropdown-trigger"
+                  onClick={() => setDocMenuOpen((prev) => !prev)}
+                  disabled={summarizing || generatingReport}
+                  style={styles.dropdownTrigger}
+                  title={selectedDoc ? selectedDoc.file_name : "Select PDF"}
+                >
+                  <div style={styles.dropdownSelectedLeft}>
+                    <span style={styles.dropdownFileName}>
+                      {selectedDoc ? selectedDoc.file_name : "Select specification PDF"}
+                    </span>
+                    {selectedDoc && (
+                      <div style={styles.dropdownBadges}>
+                        <span style={styles.pageMiniBadge}>{selectedDoc.page_count} pp.</span>
+                        <span style={styles.statusTag}>{selectedDoc.processing_status}</span>
+                      </div>
+                    )}
                   </div>
-                ))}
+                  <span style={{ ...styles.chevron, transform: docMenuOpen ? "rotate(180deg)" : "rotate(0deg)" }}>
+                    ▾
+                  </span>
+                </button>
+
+                {docMenuOpen && (
+                  <div style={styles.dropdownMenu}>
+                    {documents.map((doc) => {
+                      const isSel = String(doc.id) === String(selectedDocId);
+                      return (
+                        <button
+                          key={doc.id}
+                          type="button"
+                          className="mc-dropdown-item"
+                          onClick={() => {
+                            setSelectedDocId(String(doc.id));
+                            setDocMenuOpen(false);
+                          }}
+                          style={{
+                            ...styles.dropdownItem,
+                            backgroundColor: isSel ? "#eff6ff" : "#ffffff",
+                            borderLeft: isSel ? "3px solid #2563eb" : "3px solid transparent",
+                          }}
+                          title={doc.file_name}
+                        >
+                          <span style={styles.dropdownItemName}>{doc.file_name}</span>
+                          <div style={styles.dropdownBadges}>
+                            <span style={styles.pageMiniBadge}>{doc.page_count} pp.</span>
+                            <span style={styles.statusTag}>{doc.processing_status}</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {selectedDoc && (
+                  <div style={styles.selectedDocMetaBox}>
+                    <div style={styles.selectedDocMetaRow}>
+                      <span>Pages: <strong>{selectedDoc.page_count}</strong></span>
+                      <span>
+                        Status: <span style={styles.statusTag}>{selectedDoc.processing_status}</span>
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="mc-secondary-btn"
+                      onClick={handleReindexDocument}
+                      disabled={!selectedDocId || reindexing || summarizing || generatingReport || loading}
+                      style={{
+                        ...styles.sidebarReindexBtn,
+                        opacity: !selectedDocId || reindexing || summarizing || generatingReport || loading ? 0.55 : 1,
+                        cursor: !selectedDocId || reindexing || summarizing || generatingReport || loading ? "not-allowed" : "pointer",
+                      }}
+                    >
+                      {reindexing && <span className="btn-spinner" aria-hidden="true" />}
+                      <span>{reindexing ? "Re-indexing..." : "Re-index with Docling"}</span>
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -651,113 +746,104 @@ export default function App() {
 
         <section style={styles.mainPanel}>
           <div style={styles.tabBar}>
-            <button
-              onClick={() => setMode("chat")}
-              style={mode === "chat" ? styles.activeTab : styles.tab}
-            >
-              AI Specification Chatbot
-            </button>
-            <button
-              onClick={() => setMode("report")}
-              style={mode === "report" ? styles.activeTab : styles.tab}
-            >
-              Formal Technical Report Generator
-            </button>
-            {(loading || summarizing || generatingReport) && (
-              <div style={styles.liveBadge}>
-                {summarizing
-                  ? "Summarizing file..."
-                  : generatingReport
-                  ? "Generating structured report..."
-                  : `Generating locally (${elapsed}s)...`}
-                {loading && (
-                  <button onClick={stopGeneration} style={styles.stopBtn}>
-                    Stop
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-
-          <div style={styles.docSelectorBar}>
-            <div style={styles.docSelectorGroup}>
-              <label htmlFor="doc-selector" style={styles.docSelectorLabel}>
-                Selected Specification
-              </label>
-              <select
-                id="doc-selector"
-                className="doc-select-control"
-                value={selectedDocId}
-                onChange={(e) => setSelectedDocId(e.target.value)}
-                disabled={documents.length === 0 || summarizing || generatingReport}
-                style={{
-                  ...styles.docSelect,
-                  opacity: documents.length === 0 || summarizing || generatingReport ? 0.65 : 1,
-                }}
+            <div style={styles.segmentedTabs}>
+              <button
+                onClick={() => setMode("chat")}
+                style={mode === "chat" ? styles.activeTab : styles.tab}
               >
-                {documents.length === 0 ? (
-                  <option value="">No uploaded PDFs</option>
-                ) : (
-                  documents.map((doc) => (
-                    <option key={doc.id} value={String(doc.id)}>
-                      {doc.file_name} ({doc.page_count} pp.)
-                    </option>
-                  ))
-                )}
-              </select>
+                AI Specification Chatbot
+              </button>
+              <button
+                onClick={() => setMode("report")}
+                style={mode === "report" ? styles.activeTab : styles.tab}
+              >
+                Formal Technical Report Generator
+              </button>
             </div>
-            <div style={styles.docActionsGroup}>
-              <button
-                type="button"
-                onClick={handleReindexDocument}
-                disabled={!selectedDocId || reindexing || summarizing || generatingReport || loading}
-                style={{
-                  ...styles.reindexBtn,
-                  opacity:
-                    !selectedDocId || reindexing || summarizing || generatingReport || loading
-                      ? 0.55
-                      : 1,
-                  cursor:
-                    !selectedDocId || reindexing || summarizing || generatingReport || loading
-                      ? "not-allowed"
-                      : "pointer",
-                }}
-              >
-                {reindexing && <span className="btn-spinner" aria-hidden="true" />}
-                <span>{reindexing ? "Re-indexing..." : "Re-index with Docling"}</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleSummarizeFile}
-                disabled={!selectedDocId || reindexing || summarizing || generatingReport || loading}
-                style={{
-                  ...styles.summarizeBtn,
-                  opacity:
-                    !selectedDocId || reindexing || summarizing || generatingReport || loading
-                      ? 0.55
-                      : 1,
-                  cursor:
-                    !selectedDocId || reindexing || summarizing || generatingReport || loading
-                      ? "not-allowed"
-                      : "pointer",
-                }}
-              >
-                {summarizing && <span className="btn-spinner" aria-hidden="true" />}
-                <span>{summarizing ? "Summarizing..." : "Summarize File"}</span>
-              </button>
+
+            <div style={styles.tabRightGroup}>
+              {selectedDoc && (
+                <div style={styles.activeSpecPill} title={selectedDoc.file_name}>
+                  <span style={styles.activeSpecDot} />
+                  <span style={styles.activeSpecLabel}>Active Spec:</span>
+                  <span style={styles.activeSpecName}>{selectedDoc.file_name}</span>
+                </div>
+              )}
+              {(loading || summarizing || generatingReport) && (
+                <div style={styles.liveBadge}>
+                  {summarizing
+                    ? "Summarizing..."
+                    : generatingReport
+                    ? "Generating report..."
+                    : `Generating (${elapsed}s)...`}
+                  {loading && (
+                    <button onClick={stopGeneration} style={styles.stopBtn}>
+                      Stop
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
           {mode === "chat" ? (
             <div style={styles.chatContainer}>
-              <div style={styles.presetBox}>
-                <span style={styles.presetLabel}>One-Click Engineering Queries:</span>
-                <div style={styles.presetList}>
+              <div style={styles.chatToolbar}>
+                <div style={styles.chatToolbarLeft}>
+                  <button
+                    type="button"
+                    className="mc-secondary-btn"
+                    onClick={() => setPromptsOpen((p) => !p)}
+                    style={styles.promptsToggleBtn}
+                  >
+                    <span>Engineering Prompts</span>
+                    <span style={{ fontSize: 11 }}>{promptsOpen ? "▴" : "▾"}</span>
+                  </button>
+                  {!promptsOpen && (
+                    <div style={styles.inlineChipRow}>
+                      {SAMPLE_PROMPTS.slice(0, 2).map((q, i) => (
+                        <button
+                          key={i}
+                          type="button"
+                          className="mc-chip"
+                          onClick={() => runStreamQuery(q)}
+                          disabled={loading}
+                          style={styles.compactChip}
+                          title={q}
+                        >
+                          {q}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="mc-primary-btn"
+                  onClick={handleSummarizeFile}
+                  disabled={!selectedDocId || reindexing || summarizing || generatingReport || loading}
+                  style={{
+                    ...styles.summarizeBtn,
+                    opacity: !selectedDocId || reindexing || summarizing || generatingReport || loading ? 0.55 : 1,
+                    cursor: !selectedDocId || reindexing || summarizing || generatingReport || loading ? "not-allowed" : "pointer",
+                  }}
+                >
+                  {summarizing && <span className="btn-spinner" aria-hidden="true" />}
+                  <span>{summarizing ? "Summarizing..." : "Summarize PDF"}</span>
+                </button>
+              </div>
+
+              {promptsOpen && (
+                <div style={styles.promptsDrawer}>
                   {SAMPLE_PROMPTS.map((q, i) => (
                     <button
                       key={i}
                       type="button"
-                      onClick={() => runStreamQuery(q)}
+                      className="mc-chip"
+                      onClick={() => {
+                        setPromptsOpen(false);
+                        runStreamQuery(q);
+                      }}
                       disabled={loading}
                       style={styles.presetChip}
                     >
@@ -765,10 +851,10 @@ export default function App() {
                     </button>
                   ))}
                 </div>
-              </div>
+              )}
 
               <div style={styles.chatHistory}>
-                {messages.map((m, idx) => (
+                {visibleMessages.map((m, idx) => (
                   <div
                     key={idx}
                     style={m.role === "user" ? styles.userBubble : styles.botBubble}
@@ -806,6 +892,7 @@ export default function App() {
                               <button
                                 key={key}
                                 type="button"
+                                className="mc-chip"
                                 onClick={() => setExpandedSource(isSelected ? null : key)}
                                 style={isSelected ? styles.activeCiteChip : styles.citeChip}
                               >
@@ -834,76 +921,122 @@ export default function App() {
               </div>
 
               <form
+                className="mc-ask-bar"
                 onSubmit={(e) => {
                   e.preventDefault();
                   runStreamQuery(input);
                 }}
-                style={styles.inputRow}
+                style={styles.askBar}
               >
                 <input
                   type="text"
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
-                  placeholder="Ask about ASTM grades, yield strength, Fe-C diagrams, or heat treatments..."
-                  style={styles.searchInput}
+                  placeholder="Ask about ASTM grades, yield strength, chemical limits, or heat treatments..."
+                  style={styles.askInput}
                 />
-                <button type="submit" disabled={loading} style={styles.searchBtn}>
+                <button
+                  type="submit"
+                  className="mc-primary-btn"
+                  disabled={loading}
+                  style={styles.askBtn}
+                >
                   Ask AI
                 </button>
               </form>
             </div>
           ) : (
             <div style={styles.reportContainer}>
-              <div style={styles.presetBox}>
-                <span style={styles.presetLabel}>Formal Engineering Report Templates:</span>
-                <div style={styles.presetList}>
-                  {REPORT_TEMPLATES.map((tpl, i) => (
-                    <button
-                      key={i}
-                      type="button"
-                      onClick={() => {
-                        setInput(tpl);
-                        handleGenerateStructuredReport(tpl);
-                      }}
-                      disabled={!selectedDocId || generatingReport || summarizing || loading}
-                      style={styles.presetChip}
-                    >
-                      {tpl}
-                    </button>
-                  ))}
+              <div style={styles.reportConfigCard}>
+                <div style={styles.reportConfigHeader}>
+                  <div>
+                    <div style={styles.reportConfigEyebrow}>FORMAL SPECIFICATION EXTRACTION</div>
+                    <h3 style={styles.reportConfigTitle}>
+                      {selectedDoc ? `${selectedDoc.file_name} (${selectedDoc.page_count} pp.)` : "Select a specification PDF from the sidebar"}
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    className="mc-secondary-btn"
+                    onClick={() => setTemplatesOpen((p) => !p)}
+                    style={styles.promptsToggleBtn}
+                  >
+                    <span>Preset Templates</span>
+                    <span style={{ fontSize: 11 }}>{templatesOpen ? "▴" : "▾"}</span>
+                  </button>
                 </div>
-              </div>
 
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  handleGenerateStructuredReport(input);
-                }}
-                style={styles.inputRow}
-              >
-                <input
-                  type="text"
-                  value={input}
-                  onChange={(e) => setInput(e.target.value)}
-                  placeholder="Optional custom topic (leave blank for full specification report of selected PDF)..."
-                  style={styles.searchInput}
-                />
-                <button
-                  type="submit"
-                  disabled={!selectedDocId || generatingReport || summarizing || loading}
-                  style={{
-                    ...styles.reportActionBtn,
-                    opacity: !selectedDocId || generatingReport || summarizing || loading ? 0.55 : 1,
-                    cursor:
-                      !selectedDocId || generatingReport || summarizing || loading
-                        ? "not-allowed"
-                        : "pointer",
+                {templatesOpen && (
+                  <div style={styles.templatesDrawer}>
+                    {REPORT_TEMPLATES.map((tpl, i) => (
+                      <button
+                        key={i}
+                        type="button"
+                        className="mc-chip"
+                        onClick={() => {
+                          setInput(tpl);
+                          setTemplatesOpen(false);
+                          handleGenerateStructuredReport(tpl);
+                        }}
+                        disabled={!selectedDocId || generatingReport || summarizing || loading}
+                        style={styles.presetChip}
+                      >
+                        {tpl}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleGenerateStructuredReport(input);
                   }}
+                  style={styles.reportFormRow}
                 >
-                  {generatingReport && <span className="btn-spinner" aria-hidden="true" />}
-                  <span>{generatingReport ? "Generating..." : "Generate Report"}</span>
-                </button>
-              </form>
+                  <div style={styles.reportInputCol}>
+                    <label htmlFor="report-topic-input" style={styles.reportFieldLabel}>
+                      Target Grade / Topic
+                    </label>
+                    <input
+                      id="report-topic-input"
+                      type="text"
+                      className="mc-input-light"
+                      value={input}
+                      onChange={(e) => setInput(e.target.value)}
+                      placeholder="e.g., TP304, TP316L, or leave blank for full specification"
+                      style={styles.lightInput}
+                    />
+                  </div>
+
+                  <label style={styles.enrichCheckboxLabel}>
+                    <input
+                      type="checkbox"
+                      checked={includeWebEnrichment}
+                      onChange={(e) => setIncludeWebEnrichment(e.target.checked)}
+                      style={{ accentColor: "#2563eb", width: 15, height: 15, cursor: "pointer" }}
+                    />
+                    <span>Enrich missing equivalents from internet</span>
+                  </label>
+
+                  <button
+                    type="submit"
+                    className="mc-primary-btn"
+                    disabled={!selectedDocId || generatingReport || summarizing || loading}
+                    style={{
+                      ...styles.reportActionBtn,
+                      opacity: !selectedDocId || generatingReport || summarizing || loading ? 0.55 : 1,
+                      cursor:
+                        !selectedDocId || generatingReport || summarizing || loading
+                          ? "not-allowed"
+                          : "pointer",
+                    }}
+                  >
+                    {generatingReport && <span className="btn-spinner" aria-hidden="true" />}
+                    <span>{generatingReport ? "Generating..." : "Generate Report"}</span>
+                  </button>
+                </form>
+              </div>
 
               {reportError && (
                 <div
@@ -1441,71 +1574,76 @@ export default function App() {
 const styles = {
   page: {
     minHeight: "100vh",
-    backgroundColor: "#f1f5f9",
+    backgroundColor: "#f8fafc",
     color: "#0f172a",
-    fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
-    padding: "20px 24px",
+    fontFamily: "var(--sans)",
+    padding: "18px 24px",
   },
   header: {
-    maxWidth: 1280,
-    margin: "0 auto 20px auto",
+    maxWidth: 1320,
+    margin: "0 auto 18px auto",
     backgroundColor: "#0f172a",
     color: "#f8fafc",
     borderRadius: 14,
-    padding: "18px 24px",
+    padding: "16px 22px",
     display: "flex",
     justifyContent: "space-between",
     alignItems: "center",
     flexWrap: "wrap",
     gap: 16,
+    boxShadow: "0 10px 25px -5px rgba(15, 23, 42, 0.16)",
   },
-  badgeRow: { display: "flex", gap: 8, alignItems: "center", marginBottom: 6 },
+  headerLeft: { display: "flex", flexDirection: "column", gap: 4 },
+  badgeRow: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" },
   badge: {
-    fontSize: 11,
+    fontSize: 10.5,
     fontWeight: 700,
     letterSpacing: "0.08em",
     color: "#38bdf8",
     backgroundColor: "rgba(56, 189, 248, 0.14)",
-    padding: "3px 8px",
-    borderRadius: 4,
+    border: "1px solid rgba(56, 189, 248, 0.28)",
+    padding: "3px 9px",
+    borderRadius: 999,
   },
-  subBadge: { fontSize: 11, fontWeight: 600, color: "#94a3b8" },
-  title: { margin: 0, fontSize: 20, fontWeight: 700, color: "#ffffff" },
+  subBadge: { fontSize: 11, fontWeight: 600, color: "#94a3b8", letterSpacing: "0.02em" },
+  title: { margin: 0, fontSize: 20, fontWeight: 700, color: "#ffffff", letterSpacing: "-0.01em" },
   kpiRow: { display: "flex", gap: 10, flexWrap: "wrap" },
   kpiCard: {
-    backgroundColor: "#1e293b",
-    border: "1px solid #334155",
+    backgroundColor: "rgba(255, 255, 255, 0.06)",
+    backdropFilter: "blur(10px)",
+    WebkitBackdropFilter: "blur(10px)",
+    border: "1px solid rgba(255, 255, 255, 0.12)",
     borderRadius: 10,
-    padding: "8px 14px",
+    padding: "7px 13px",
     display: "flex",
     flexDirection: "column",
-    minWidth: 125,
+    minWidth: 124,
   },
-  kpiLabel: { fontSize: 10, fontWeight: 700, color: "#94a3b8", letterSpacing: "0.06em" },
+  kpiLabel: { fontSize: 9.5, fontWeight: 700, color: "#94a3b8", letterSpacing: "0.07em" },
   kpiValue: {
-    marginTop: 4,
-    fontSize: 13,
-    fontWeight: 700,
+    marginTop: 3,
+    fontSize: 12.5,
+    fontWeight: 600,
     color: "#f8fafc",
     display: "flex",
     alignItems: "center",
     gap: 7,
   },
-  dot: { width: 8, height: 8, borderRadius: "50%" },
+  dot: { width: 8, height: 8, borderRadius: "50%", flexShrink: 0 },
   toast: {
-    maxWidth: 1280,
-    margin: "0 auto 16px auto",
-    padding: "12px 16px",
-    borderRadius: 8,
+    maxWidth: 1320,
+    margin: "0 auto 14px auto",
+    padding: "11px 16px",
+    borderRadius: 10,
     border: "1px solid",
-    fontSize: 14,
+    fontSize: 13.5,
     fontWeight: 500,
   },
   grid: {
-    maxWidth: 1280,
+    maxWidth: 1320,
     margin: "0 auto",
     display: "grid",
-    gridTemplateColumns: "310px 1fr",
+    gridTemplateColumns: "316px 1fr",
     gap: 20,
     alignItems: "start",
   },
@@ -1515,22 +1653,24 @@ const styles = {
     border: "1px solid #e2e8f0",
     borderRadius: 14,
     padding: 20,
-    height: "calc(100vh - 155px)",
-    minHeight: 580,
-    maxHeight: 840,
+    height: "calc(100vh - 148px)",
+    minHeight: 600,
+    maxHeight: 860,
     overflow: "hidden",
     display: "flex",
     flexDirection: "column",
+    boxShadow: "0 1px 3px rgba(15, 23, 42, 0.04)",
   },
   card: {
     backgroundColor: "#ffffff",
     border: "1px solid #e2e8f0",
     borderRadius: 14,
-    padding: 18,
+    padding: 16,
+    boxShadow: "0 1px 3px rgba(15, 23, 42, 0.04)",
   },
-  cardHeaderRow: { display: "flex", justifyContent: "space-between", alignItems: "center" },
-  cardTitle: { margin: 0, fontSize: 15, fontWeight: 700, color: "#0f172a" },
-  cardSub: { margin: "4px 0 14px 0", fontSize: 12, color: "#64748b" },
+  cardHeaderRow: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 },
+  cardTitle: { margin: 0, fontSize: 14.5, fontWeight: 700, color: "#0f172a" },
+  cardSub: { margin: "3px 0 11px 0", fontSize: 12, color: "#64748b" },
   countTag: {
     backgroundColor: "#eff6ff",
     color: "#2563eb",
@@ -1539,71 +1679,155 @@ const styles = {
     padding: "2px 8px",
     borderRadius: 999,
   },
-  uploadForm: { display: "flex", flexDirection: "column", gap: 10 },
+  uploadForm: { display: "flex", flexDirection: "column", gap: 9 },
   dropzone: {
-    border: "1.5px dashed #94a3b8",
-    borderRadius: 8,
-    padding: "16px 10px",
+    border: "1.5px dashed #cbd5e1",
+    borderRadius: 10,
+    padding: "12px 10px",
     textAlign: "center",
     cursor: "pointer",
     backgroundColor: "#f8fafc",
   },
-  dropText: { fontSize: 13, fontWeight: 600, color: "#334155", wordBreak: "break-word" },
+  dropText: { fontSize: 12.5, fontWeight: 600, color: "#334155", wordBreak: "break-word" },
   primaryBtn: {
     backgroundColor: "#2563eb",
     color: "#ffffff",
     border: "none",
     borderRadius: 8,
-    padding: "10px 16px",
-    fontSize: 14,
+    padding: "9px 14px",
+    fontSize: 13.5,
     fontWeight: 600,
     cursor: "pointer",
   },
-  muted: { margin: "10px 0 0 0", fontSize: 13, color: "#64748b" },
-  docList: { marginTop: 12, display: "flex", flexDirection: "column", gap: 8 },
-  docItem: {
+  muted: { margin: "8px 0 0 0", fontSize: 13, color: "#64748b" },
+  dropdownWrap: { position: "relative", display: "flex", flexDirection: "column", gap: 10 },
+  dropdownTrigger: {
+    width: "100%",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
     padding: "10px 12px",
-    borderRadius: 8,
     backgroundColor: "#f8fafc",
-    border: "1px solid #e2e8f0",
+    border: "1px solid #cbd5e1",
+    borderRadius: 10,
+    cursor: "pointer",
+    textAlign: "left",
   },
-  docName: {
+  dropdownSelectedLeft: { display: "flex", flexDirection: "column", gap: 5, minWidth: 0, flex: 1 },
+  dropdownFileName: {
     fontSize: 13,
     fontWeight: 600,
+    color: "#0f172a",
     whiteSpace: "nowrap",
     overflow: "hidden",
     textOverflow: "ellipsis",
   },
-  docMeta: {
-    marginTop: 5,
+  dropdownBadges: { display: "flex", alignItems: "center", gap: 6 },
+  pageMiniBadge: {
+    fontSize: 11,
+    fontWeight: 600,
+    color: "#475569",
+    backgroundColor: "#e2e8f0",
+    padding: "1px 7px",
+    borderRadius: 999,
+  },
+  chevron: { fontSize: 13, color: "#64748b", transition: "transform 0.15s ease", flexShrink: 0 },
+  dropdownMenu: {
+    position: "absolute",
+    top: "calc(100% - 92px)",
+    left: 0,
+    right: 0,
+    zIndex: 30,
+    backgroundColor: "#ffffff",
+    border: "1px solid #cbd5e1",
+    borderRadius: 10,
+    boxShadow: "0 14px 28px -6px rgba(15, 23, 42, 0.16)",
+    maxHeight: 240,
+    overflowY: "auto",
+    padding: "4px 0",
+  },
+  dropdownItem: {
+    width: "100%",
+    display: "flex",
+    flexDirection: "column",
+    gap: 4,
+    padding: "9px 12px",
+    border: "none",
+    borderBottom: "1px solid #f1f5f9",
+    cursor: "pointer",
+    textAlign: "left",
+  },
+  dropdownItemName: {
+    fontSize: 12.5,
+    fontWeight: 600,
+    color: "#0f172a",
+    whiteSpace: "nowrap",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+  },
+  selectedDocMetaBox: {
+    backgroundColor: "#f8fafc",
+    border: "1px solid #e2e8f0",
+    borderRadius: 10,
+    padding: "10px 12px",
+    display: "flex",
+    flexDirection: "column",
+    gap: 8,
+  },
+  selectedDocMetaRow: {
     display: "flex",
     justifyContent: "space-between",
+    alignItems: "center",
     fontSize: 12,
-    color: "#64748b",
+    color: "#475569",
+  },
+  sidebarReindexBtn: {
+    width: "100%",
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    backgroundColor: "#ffffff",
+    color: "#334155",
+    border: "1px solid #cbd5e1",
+    borderRadius: 8,
+    padding: "7px 10px",
+    fontSize: 12.5,
+    fontWeight: 600,
   },
   statusTag: {
-    backgroundColor: "#dcfce7",
-    color: "#166534",
-    padding: "2px 8px",
+    backgroundColor: "#ecfdf5",
+    color: "#065f46",
+    border: "1px solid #a7f3d0",
+    padding: "1px 8px",
     borderRadius: 999,
     fontSize: 11,
     fontWeight: 600,
   },
   tabBar: {
     display: "flex",
-    gap: 10,
+    justifyContent: "space-between",
+    gap: 12,
     alignItems: "center",
     borderBottom: "1px solid #e2e8f0",
     paddingBottom: 12,
     marginBottom: 14,
     flexWrap: "wrap",
   },
-  tab: {
+  segmentedTabs: {
+    display: "inline-flex",
     backgroundColor: "#f1f5f9",
+    padding: 4,
+    borderRadius: 10,
+    gap: 4,
+  },
+  tab: {
+    backgroundColor: "transparent",
     color: "#475569",
     border: "none",
-    borderRadius: 8,
-    padding: "9px 16px",
+    borderRadius: 7,
+    padding: "7px 14px",
     fontSize: 13,
     fontWeight: 600,
     cursor: "pointer",
@@ -1612,20 +1836,47 @@ const styles = {
     backgroundColor: "#0f172a",
     color: "#ffffff",
     border: "none",
-    borderRadius: 8,
-    padding: "9px 16px",
+    borderRadius: 7,
+    padding: "7px 14px",
     fontSize: 13,
     fontWeight: 600,
     cursor: "pointer",
+    boxShadow: "0 1px 3px rgba(15, 23, 42, 0.2)",
+  },
+  tabRightGroup: { display: "flex", alignItems: "center", gap: 8, minWidth: 0, flexWrap: "wrap" },
+  activeSpecPill: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 6,
+    backgroundColor: "#f8fafc",
+    border: "1px solid #e2e8f0",
+    borderRadius: 999,
+    padding: "5px 12px",
+    fontSize: 12,
+    maxWidth: 320,
+  },
+  activeSpecDot: {
+    width: 7,
+    height: 7,
+    borderRadius: "50%",
+    backgroundColor: "#10b981",
+    flexShrink: 0,
+  },
+  activeSpecLabel: { color: "#64748b", fontWeight: 600, flexShrink: 0 },
+  activeSpecName: {
+    color: "#0f172a",
+    fontWeight: 700,
+    whiteSpace: "nowrap",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
   },
   liveBadge: {
-    marginLeft: "auto",
     display: "flex",
     alignItems: "center",
     gap: 8,
     backgroundColor: "#eff6ff",
     color: "#1d4ed8",
-    padding: "6px 12px",
+    padding: "5px 11px",
     borderRadius: 8,
     fontSize: 12,
     fontWeight: 600,
@@ -1635,10 +1886,175 @@ const styles = {
     color: "#fff",
     border: "none",
     borderRadius: 5,
-    padding: "3px 8px",
+    padding: "2px 8px",
     fontSize: 11,
     fontWeight: 700,
     cursor: "pointer",
+  },
+  chatToolbar: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    marginBottom: 12,
+    flexWrap: "wrap",
+  },
+  chatToolbarLeft: { display: "flex", alignItems: "center", gap: 8, flex: 1, minWidth: 0 },
+  promptsToggleBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 6,
+    backgroundColor: "#f8fafc",
+    color: "#334155",
+    border: "1px solid #cbd5e1",
+    borderRadius: 8,
+    padding: "7px 12px",
+    fontSize: 12.5,
+    fontWeight: 600,
+    cursor: "pointer",
+    flexShrink: 0,
+  },
+  inlineChipRow: { display: "flex", alignItems: "center", gap: 6, minWidth: 0, overflow: "hidden" },
+  compactChip: {
+    backgroundColor: "#ffffff",
+    color: "#475569",
+    border: "1px solid #e2e8f0",
+    borderRadius: 999,
+    padding: "5px 11px",
+    fontSize: 12,
+    cursor: "pointer",
+    whiteSpace: "nowrap",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    maxWidth: 230,
+  },
+  promptsDrawer: {
+    display: "flex",
+    flexWrap: "wrap",
+    gap: 8,
+    padding: 12,
+    marginBottom: 12,
+    backgroundColor: "#f8fafc",
+    border: "1px solid #e2e8f0",
+    borderRadius: 10,
+  },
+  summarizeBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 7,
+    backgroundColor: "#2563eb",
+    color: "#ffffff",
+    border: "none",
+    borderRadius: 8,
+    padding: "7px 14px",
+    fontSize: 12.5,
+    fontWeight: 600,
+    flexShrink: 0,
+  },
+  askBar: {
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "#ffffff",
+    border: "1px solid #cbd5e1",
+    borderRadius: 12,
+    padding: "6px 6px 6px 14px",
+    boxShadow: "0 2px 8px rgba(15, 23, 42, 0.06)",
+  },
+  askInput: {
+    flex: 1,
+    border: "none",
+    outline: "none",
+    fontSize: 14,
+    color: "#0f172a",
+    backgroundColor: "transparent",
+    padding: "6px 0",
+  },
+  askBtn: {
+    backgroundColor: "#2563eb",
+    color: "#ffffff",
+    border: "none",
+    borderRadius: 8,
+    padding: "9px 20px",
+    fontSize: 13.5,
+    fontWeight: 600,
+    cursor: "pointer",
+    flexShrink: 0,
+  },
+  reportConfigCard: {
+    backgroundColor: "#f8fafc",
+    border: "1px solid #e2e8f0",
+    borderRadius: 12,
+    padding: 18,
+    marginBottom: 16,
+  },
+  reportConfigHeader: {
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "flex-start",
+    gap: 12,
+    marginBottom: 14,
+    flexWrap: "wrap",
+  },
+  reportConfigEyebrow: {
+    fontSize: 10.5,
+    fontWeight: 700,
+    color: "#2563eb",
+    letterSpacing: "0.07em",
+    marginBottom: 3,
+  },
+  reportConfigTitle: { margin: 0, fontSize: 15, fontWeight: 700, color: "#0f172a" },
+  templatesDrawer: {
+    display: "flex",
+    flexWrap: "wrap",
+    gap: 8,
+    padding: 12,
+    marginBottom: 14,
+    backgroundColor: "#ffffff",
+    border: "1px solid #e2e8f0",
+    borderRadius: 10,
+  },
+  reportFormRow: {
+    display: "flex",
+    alignItems: "flex-end",
+    gap: 12,
+    flexWrap: "wrap",
+  },
+  reportInputCol: { flex: "1 1 280px", display: "flex", flexDirection: "column", gap: 5 },
+  reportFieldLabel: { fontSize: 12, fontWeight: 600, color: "#334155" },
+  lightInput: {
+    width: "100%",
+    padding: "10px 13px",
+    fontSize: 13.5,
+    color: "#0f172a",
+    backgroundColor: "#ffffff",
+    border: "1px solid #cbd5e1",
+    borderRadius: 8,
+    outline: "none",
+  },
+  enrichCheckboxLabel: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 8,
+    fontSize: 13,
+    fontWeight: 500,
+    color: "#334155",
+    cursor: "pointer",
+    userSelect: "none",
+    paddingBottom: 10,
+  },
+  reportActionBtn: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "#2563eb",
+    color: "#ffffff",
+    border: "none",
+    borderRadius: 8,
+    padding: "10px 20px",
+    fontSize: 13.5,
+    fontWeight: 600,
+    flexShrink: 0,
   },
   presetBox: {
     backgroundColor: "#f8fafc",

@@ -395,12 +395,60 @@ def _group_words_into_rows(words: List[tuple], y_tol: float = 3.0) -> List[List[
     return rows
 
 
+def _is_valid_grade_code(token: str) -> bool:
+    """Reject specimen/heat IDs, report codes (NIST/NCSTAR), trailing-hyphen fragments, and 1-char tokens."""
+    t = re.sub(r"[,:;]+$", "", (token or "").strip())
+    if len(t) < 2 or t.endswith("-") or t.endswith("/"):
+        return False
+    if re.match(r"^\d+(?:\.\d+)?$", t):
+        return False
+    if re.match(r"^[A-Z]\d{2,4}[A-Z]?-\w*", t):
+        return False
+    if re.match(r"^(?:NIST|NCSTAR|ASTM|ASME|TABLE|FIGURE|PAGE|SECTION|CLAUSE)\b", t, re.IGNORECASE):
+        return False
+    return True
+
+
+_GRADE_ALIAS_MAP: Dict[str, str] = {
+    "tp304": "S30400", "s30400": "TP304",
+    "tp304l": "S30403", "s30403": "TP304L",
+    "tp316": "S31600", "s31600": "TP316",
+    "tp316l": "S31603", "s31603": "TP316L",
+    "817m40": "EN24 4340", "en24": "817M40 4340", "4340": "817M40 EN24",
+}
+
+
+def _expand_grade_hint(grade_hint: str) -> str:
+    if not grade_hint or not grade_hint.strip():
+        return ""
+    extra: List[str] = []
+    for tok in re.findall(r"[A-Za-z0-9][A-Za-z0-9\-/]*", grade_hint):
+        al = _GRADE_ALIAS_MAP.get(tok.lower())
+        if al:
+            extra.append(al)
+    return " ".join([grade_hint.strip()] + extra).strip()
+
+
 def _build_grade_patterns(grade_hint: str) -> List[re.Pattern]:
-    """Build strict word-boundary regexes so e.g. TP304 never matches TP304H/TP304L."""
+    """Build strict word-boundary regexes normalized across spaces/hyphens (e.g. A325 == A 325, TP304 != TP304H)."""
     if not grade_hint or not grade_hint.strip():
         return []
-    toks = [t for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9\-/]*", grade_hint.strip()) if len(t) >= 2]
-    return [re.compile(rf"(?<![A-Za-z0-9]){re.escape(t)}(?![A-Za-z0-9])", re.IGNORECASE) for t in toks]
+    # Rejoin spaced letter+digit grade tokens like 'A 36' or 'A 325' before splitting
+    norm_hint = re.sub(r"\b([A-Za-z]{1,4})\s+(\d{2,5}[A-Za-z]?)\b", r"\1\2", grade_hint.strip())
+    toks = [t for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9\-/]*", norm_hint) if len(t) >= 2]
+    pats: List[re.Pattern] = []
+    for t in toks:
+        m_ld = re.match(r"^([A-Za-z]+)(\d+[A-Za-z0-9]*)$", t)
+        if m_ld:
+            pats.append(
+                re.compile(
+                    rf"(?<![A-Za-z0-9]){re.escape(m_ld.group(1))}[\s\-]?{re.escape(m_ld.group(2))}(?![A-Za-z0-9])",
+                    re.IGNORECASE,
+                )
+            )
+        else:
+            pats.append(re.compile(rf"(?<![A-Za-z0-9]){re.escape(t)}(?![A-Za-z0-9])", re.IGNORECASE))
+    return pats
 
 
 def _merge_hyphenated_words(words: List[tuple]) -> List[tuple]:
@@ -508,9 +556,19 @@ def _extract_grade_specs_by_coords(pdf_path: str, target_grade: str = "") -> Dic
 
             distinct_elems = {k for _, _, k, _ in elem_tokens}
             if len(distinct_elems) >= 4 and not chemical_composition:
-                # Filter to full-word element labels if >= 4 exist (avoids stray single-letter footnote 'C')
+                # Filter to full-word capitalized element labels if >= 4 exist (avoids lowercase footnote words like 'carbon'/'nickel')
                 full_word_elems = [et for et in elem_tokens if len(re.sub(r"[^A-Za-z]", "", str(et[3][4]))) >= 4]
-                check_elems = full_word_elems if len(full_word_elems) >= 4 else elem_tokens
+                cap_elems = [et for et in full_word_elems if str(et[3][4])[:1].isupper()]
+                cluster_pool = cap_elems if len(cap_elems) >= 4 else (full_word_elems if len(full_word_elems) >= 4 else elem_tokens)
+
+                # Cluster element labels by x0 (+-25pt) so footnote prose on the right does not break transposed-table detection
+                best_cluster: List[tuple[float, float, str, tuple]] = []
+                for seed in cluster_pool:
+                    sx0 = seed[3][0]
+                    grp = [et for et in cluster_pool if abs(et[3][0] - sx0) <= 25.0]
+                    if len({g[2] for g in grp}) > len({g[2] for g in best_cluster}):
+                        best_cluster = grp
+                check_elems = best_cluster if len({g[2] for g in best_cluster}) >= 4 else cluster_pool
                 xs = [xc for xc, _, _, _ in check_elems]
                 ys = [yc for _, yc, _, _ in check_elems]
                 x_spread = max(xs) - min(xs)
@@ -523,6 +581,7 @@ def _extract_grade_specs_by_coords(pdf_path: str, target_grade: str = "") -> Dic
                     grade_cand_words = [
                         w for w in words
                         if w[0] > max_elem_x + 5.0
+                        and _is_valid_grade_code(str(w[4]))
                         and re.match(r"^(?:[A-Z]{1,4}\d{2,5}[A-Z0-9\-]*|[A-Z]\d{5})$", re.sub(r"[,:;]$", "", str(w[4]).strip()))
                     ]
 
@@ -532,13 +591,11 @@ def _extract_grade_specs_by_coords(pdf_path: str, target_grade: str = "") -> Dic
                             if _matches_any(str(w[4]), grade_pats):
                                 chosen_word = w
                                 break
-                    if chosen_word is None:
+                    if chosen_word is None and not grade_pats:
                         for w in grade_cand_words:
                             if _matches_any(str(w[4]), default_pats):
                                 chosen_word = w
                                 break
-                    if chosen_word is None and grade_cand_words:
-                        chosen_word = grade_cand_words[0]
 
                     if chosen_word is not None:
                         col_x0 = chosen_word[0]
@@ -634,6 +691,8 @@ def _extract_grade_specs_by_coords(pdf_path: str, target_grade: str = "") -> Dic
                 band_low = " ".join(str(w[4]).lower() for w in band_words)
                 if not any(kw in band_low for kw in ("ksi", "mpa", "strength", "hardness", "elongation", "yield")):
                     continue
+                if "table" not in band_low and not any(u in band_low for u in ("ksi", "mpa", "hb", "hrc", "min", "max")):
+                    continue
 
                 new_mech_cols: Dict[str, float] = {}
                 prop_x0s: List[float] = []
@@ -656,7 +715,7 @@ def _extract_grade_specs_by_coords(pdf_path: str, target_grade: str = "") -> Dic
                     elif tok == "elongation" and "elongation" not in new_mech_cols:
                         new_mech_cols["elongation"] = xc
 
-                if new_mech_cols and prop_x0s:
+                if new_mech_cols and prop_x0s and (len(new_mech_cols) >= 2 or "table" in band_low):
                     mx_min = min(prop_x0s) - 14.0
                     mx_max = max(prop_x1s) + 65.0
                     mech_page_candidates.append((page_no, base_y, mx_min, mx_max, new_mech_cols, words, rows))
@@ -694,84 +753,115 @@ def _extract_grade_specs_by_coords(pdf_path: str, target_grade: str = "") -> Dic
                     nearest_x, nearest_key = min(active_chem_cols, key=lambda col: abs(col[0] - wx))
                     if abs(nearest_x - wx) <= 55.0 and re.search(r"\d", str(w[4])):
                         max_map[nearest_key] = str(w[4]).strip()
-            for elem in CANONICAL_CHEM_ORDER:
-                chemical_composition.append({
-                    "element": elem,
-                    "min_val": min_map.get(elem, "—"),
-                    "max_val": max_map.get(elem, "—"),
-                    "source_page": chem_pg,
-                })
+            if min_map or max_map:
+                for elem in CANONICAL_CHEM_ORDER:
+                    chemical_composition.append({
+                        "element": elem,
+                        "min_val": min_map.get(elem, "—"),
+                        "max_val": max_map.get(elem, "—"),
+                        "source_page": chem_pg,
+                    })
         else:
             # Multi-grade horizontal table
             chosen_chem = None
-            pats_to_use = grade_pats or default_pats
+            pats_to_use = _build_grade_patterns(_expand_grade_hint(target_grade)) if grade_pats else default_pats
             for pg, r in horiz_chem_rows:
                 row_txt = " ".join(str(w[4]) for w in r)
+                # Never treat mechanical [MPa] rows (e.g. Table 4) as chemical composition rows
+                if re.search(r"\[\s*\d+\s*\]", row_txt):
+                    continue
                 if _matches_any(row_txt, pats_to_use):
                     chosen_chem = (pg, r)
                     break
-            if chosen_chem is None:
-                chosen_chem = max(horiz_chem_rows, key=lambda item: sum(1 for w in item[1] if re.search(r"\d+\.\d+", str(w[4]))))
 
-            chem_pg, chem_row = chosen_chem
-            min_col_x = min(xc for xc, _ in active_chem_cols) - 22.0
-            if not matched_grade_name:
-                gtoks = [str(w[4]).strip() for w in chem_row if w[0] < min_col_x and not re.match(r"^\d+\.\d+$", str(w[4]).strip())]
-                if gtoks:
-                    matched_grade_name = gtoks[0]
+            if chosen_chem is not None:
+                chem_pg, chem_row = chosen_chem
+                min_col_x = min(xc for xc, _ in active_chem_cols) - 22.0
+                if not matched_grade_name:
+                    gtoks = [
+                        str(w[4]).strip()
+                        for w in chem_row
+                        if w[0] < min_col_x and _is_valid_grade_code(str(w[4]).strip())
+                    ]
+                    if gtoks:
+                        matched_grade_name = gtoks[0]
 
-            by_elem: Dict[str, tuple[str, str]] = {}
-            others_parts: List[str] = []
-            for w in chem_row:
-                wx = (w[0] + w[2]) / 2.0
-                if wx < min_col_x:
-                    continue
-                val_str = str(w[4]).strip()
-                if not (re.search(r"\d", val_str) or val_str in {"-", "—", "–"}):
-                    continue
-                nearest_x, nearest_key = min(active_chem_cols, key=lambda col: abs(col[0] - wx))
-                if abs(nearest_x - wx) > 55.0:
-                    continue
-                if nearest_key.startswith("EXTRA:"):
-                    extra_sym = nearest_key.split(":", 1)[1]
-                    mn, mx = _parse_chem_cell(val_str)
-                    if mn != "—" or mx != "—":
-                        others_parts.append(f"{extra_sym}: {mn}-{mx}" if (mn != "—" and mx != "—") else f"{extra_sym}: {mx if mx != '—' else mn}")
-                elif nearest_key in CANONICAL_CHEM_ORDER and nearest_key not in by_elem:
-                    by_elem[nearest_key] = _parse_chem_cell(val_str)
+                by_elem: Dict[str, tuple[str, str]] = {}
+                others_parts: List[str] = []
+                for w in chem_row:
+                    wx = (w[0] + w[2]) / 2.0
+                    if wx < min_col_x:
+                        continue
+                    val_str = str(w[4]).strip()
+                    if not (re.search(r"\d", val_str) or val_str in {"-", "—", "–"}):
+                        continue
+                    # Reject grade numbers (348, 34800), standard numbers, and mechanical strength integers (75, 515)
+                    if re.match(r"^\d{2,}$", val_str) or _is_valid_grade_code(val_str):
+                        continue
+                    nearest_x, nearest_key = min(active_chem_cols, key=lambda col: abs(col[0] - wx))
+                    if abs(nearest_x - wx) > 55.0:
+                        continue
+                    if nearest_key.startswith("EXTRA:"):
+                        extra_sym = nearest_key.split(":", 1)[1]
+                        mn, mx = _parse_chem_cell(val_str)
+                        if mn != "—" or mx != "—":
+                            others_parts.append(f"{extra_sym}: {mn}-{mx}" if (mn != "—" and mx != "—") else f"{extra_sym}: {mx if mx != '—' else mn}")
+                    elif nearest_key in CANONICAL_CHEM_ORDER and nearest_key not in by_elem:
+                        by_elem[nearest_key] = _parse_chem_cell(val_str)
 
-            for elem in CANONICAL_CHEM_ORDER:
-                if elem == "Others":
-                    chemical_composition.append({
-                        "element": "Others",
-                        "min_val": "—",
-                        "max_val": "; ".join(others_parts) if others_parts else "—",
-                        "source_page": chem_pg,
-                    })
-                else:
-                    mn, mx = by_elem.get(elem, ("—", "—"))
-                    chemical_composition.append({
-                        "element": elem,
-                        "min_val": mn,
-                        "max_val": mx,
-                        "source_page": chem_pg,
-                    })
+                for elem in CANONICAL_CHEM_ORDER:
+                    if elem == "Others":
+                        chemical_composition.append({
+                            "element": "Others",
+                            "min_val": "—",
+                            "max_val": "; ".join(others_parts) if others_parts else "—",
+                            "source_page": chem_pg,
+                        })
+                    else:
+                        mn, mx = by_elem.get(elem, ("—", "—"))
+                        chemical_composition.append({
+                            "element": elem,
+                            "min_val": mn,
+                            "max_val": mx,
+                            "source_page": chem_pg,
+                        })
 
     # --- Parse Mechanical Properties (strictly right of mx_min and left of mx_max) ---
-    pats_mech = grade_pats or _build_grade_patterns(f"{matched_grade_name} {matched_uns_code}".strip()) or default_pats
+    _GRADE_UNS_ALIASES: Dict[str, str] = {
+        "tp304": "S30400", "s30400": "TP304",
+        "tp304l": "S30403", "s30403": "TP304L",
+        "tp316": "S31600", "s31600": "TP316",
+        "tp316l": "S31603", "s31603": "TP316L",
+    }
+    alias_tokens: List[str] = []
+    if target_grade:
+        for tok in re.findall(r"[A-Za-z0-9][A-Za-z0-9\-/]*", target_grade):
+            alias = _GRADE_UNS_ALIASES.get(tok.lower())
+            if alias:
+                alias_tokens.append(alias)
+    if matched_grade_name:
+        alias_tokens.append(matched_grade_name)
+    if matched_uns_code:
+        alias_tokens.append(matched_uns_code)
+    combined_mech_hint = " ".join(
+        p for p in [target_grade.strip(), " ".join(alias_tokens)] if p
+    ).strip()
+    pats_mech = _build_grade_patterns(combined_mech_hint) if combined_mech_hint else default_pats
+
     for mech_pg, header_y, mx_min, mx_max, cols_map, page_words, page_rows in mech_page_candidates:
-        # Candidate rows below header_y where left-column tokens match target grade
+        # Match any word/token in the left Grade/UNS columns (x < 220 & < mx_min)
+        left_limit = min(mx_min, 220.0) if mx_min > 40.0 else mx_min
         matched_row = None
         for r in page_rows:
             if r[0][1] <= header_y + 10.0:
                 continue
-            left_txt = " ".join(str(w[4]).strip() for w in r if w[0] < mx_min)
-            if _matches_any(left_txt, pats_mech):
+            left_words = [w for w in r if w[0] < left_limit]
+            if any(_matches_any(str(w[4]).strip(), pats_mech) for w in left_words):
                 matched_row = r
                 break
 
-        if matched_row is None:
-            # Fallback to first data row with bracket values in property columns
+        if matched_row is None and not grade_pats:
+            # Only fall back to first data row when NO target_grade was specified
             for r in page_rows:
                 if r[0][1] <= header_y + 10.0:
                     continue
@@ -784,8 +874,8 @@ def _extract_grade_specs_by_coords(pdf_path: str, target_grade: str = "") -> Dic
             continue
 
         row_y = sum(w[1] for w in matched_row) / len(matched_row)
-        # Try exact row (+-4pt) first, then +-18pt vertical band if needed
-        for y_band in (4.5, 18.0):
+        # Try exact row (+-4.5pt) first, then +-14pt vertical band for stacked Grade/UNS lines
+        for y_band in (4.5, 14.0):
             band_prop_words = sorted(
                 [
                     w for w in page_words
@@ -1600,6 +1690,7 @@ class EquivalentSpecificationItem(BaseModel):
     standard_body: str = ""
     grade: str = ""
     source_page: int = 0
+    verification_status: Optional[str] = None
 
 
 class ReportSchema(BaseModel):
@@ -1636,12 +1727,14 @@ class ReportQualitativeSchema(BaseModel):
     colour_code: str = "—"
     equivalent_header_specs: List[EquivalentHeaderSpecItem] = Field(default_factory=list)
     composition_footnote: str = ""
+    mechanical_properties: List[MechanicalPropertyItem] = Field(default_factory=list)
     metallurgical_properties: List[MetallurgicalPropertyItem] = Field(default_factory=list)
     equivalent_specifications: List[EquivalentSpecificationItem] = Field(default_factory=list)
 
 
 class DocumentReportRequest(BaseModel):
     topic: Optional[str] = ""
+    include_web_enrichment: bool = True
 
 
 class DocxReportRequest(BaseModel):
@@ -1792,6 +1885,9 @@ def _verify_report_against_chunks(
                 item["source_page"] = pg
 
     for item in verified.get("equivalent_specifications") or []:
+        if str(item.get("verification_status") or "") == "Enriched (Web Reference)":
+            item["source_excerpt"] = item.get("source_excerpt") or "Enriched (Web Reference)"
+            continue
         status, excerpt, pg = _find_verification_match(
             [item.get("grade"), item.get("standard_body"), item.get("country")],
             int(item.get("source_page") or 0),
@@ -2390,7 +2486,7 @@ def summarize_document(document_id: int):
                     if c_pg:
                         table_pages.add(int(c_pg))
                     lines = [
-                        f"[Clean Chemical Composition Table — {g_label}, Page {c_pg}]",
+                        f"[Table 1 (Chemical Requirements) — {g_label}, Page {c_pg}]",
                         "| Element | Min (%) | Max (%) |",
                         "|---|---|---|",
                     ]
@@ -2403,7 +2499,7 @@ def summarize_document(document_id: int):
                     if m_pg:
                         table_pages.add(int(m_pg))
                     lines = [
-                        f"[Clean Mechanical Properties Table — {g_label}, Page {m_pg}]",
+                        f"[Table 4 (Tensile Requirements) — {g_label}, Page {m_pg}]",
                         "| Property | Minimum | Maximum |",
                         "|---|---|---|",
                     ]
@@ -2431,34 +2527,46 @@ def summarize_document(document_id: int):
             key=lambda c: (c["page_number"] if c["page_number"] is not None else 10**9, c.get("chunk_index", 0), c["id"]),
         )
 
-        p1_ctx = _format_chunks_context(p1_chunks)[:1200]
-        ht_ctx = ""
-        if ht_chunks:
-            ht_raw = ht_chunks[0].get("content") or ""
-            ht_pg = ht_chunks[0].get("page_number") or 0
-            m_ht = re.search(r"(?:5\.2|6\.2|heat\s+treatment|anneal|6\.1\.7|16\.\s*certif)", ht_raw, re.IGNORECASE)
-            if m_ht and len(ht_raw) > 1200:
-                start = max(0, m_ht.start() - 120)
-                ht_ctx = f"[Page {ht_pg}]\n{ht_raw[start:start + 1150]}"
+        raw_p1_ctx = _format_chunks_context(p1_chunks)
+        # Strip archival repository watermarks & USDOE-NE approval footnotes from Page 1 before sending to Ollama
+        cleaned_p1_lines: List[str] = []
+        for ln in raw_p1_ctx.splitlines():
+            low_ln = ln.lower()
+            if (
+                "superseded and replaced" in low_ln
+                or "contact astm international" in low_ln
+                or "usdoe-ne" in low_ln
+            ):
+                continue
+            cleaned_p1_lines.append(ln)
+        p1_ctx = "\n".join(cleaned_p1_lines).strip()[:1050]
+        # Prefer General Requirements / Heat Treatment / Testing clauses (e.g. Pages 2, 5, 7) and skip raw Page 4 continuation tables
+        clause_ctxs: List[str] = []
+        for ch in [pair[1] for pair in ht_scored[:3]]:
+            c_raw = ch.get("content") or ""
+            c_pg = ch.get("page_number") or 0
+            if "continued" in c_raw.lower() and ". . ." in c_raw.lower():
+                continue
+            m_ht = re.search(r"(?:5\.2|6\.2|heat\s+treatment|anneal|6\.1\.7|11\.|12\.|14\.|16\.\s*certif)", c_raw, re.IGNORECASE)
+            if m_ht and len(c_raw) > 800:
+                start = max(0, m_ht.start() - 80)
+                clause_ctxs.append(f"[Page {c_pg}]\n{c_raw[start:start + 750]}")
             else:
-                ht_ctx = _format_chunks_context(ht_chunks)[:1200]
-        prose_ctx = "\n\n".join(part for part in (p1_ctx, ht_ctx) if part)
-        table_ctx = "\n\n".join(table_md_blocks[:2])[:1800]
-        context_text = f"{prose_ctx}\n\n{table_ctx}".strip()
+                clause_ctxs.append(f"[Page {c_pg}]\n{c_raw[:750]}")
+            if ch["id"] not in selected_map:
+                selected_map[ch["id"]] = ch
+        prose_ctx = "\n\n".join(part for part in ([p1_ctx] + clause_ctxs[:2]) if part)[:2000]
+        table_ctx = "\n\n".join(table_md_blocks[:2])[:1150]
+        context_text = f"{prose_ctx}\n\n{table_ctx}".strip()[:3200]
 
         system_prompt = (
-            "You are a strict technical specification extractor. "
-            "Summarize ONLY what is explicitly stated in the provided CONTEXT. "
-            "Never guess element names for numbers unless they appear in a clearly aligned Markdown table row, "
-            "never invent heat-treatment states like 'as-rolled' or 'as-tempered', and never repeat sentences or bullet points. "
-            "Do NOT use outside knowledge, do NOT invent edition years, applications, or 'References' sections, "
-            "and do NOT emit inline bracketed index spam like '[Page 4] [1]', '[1]', '[2]', or '[27' "
-            "(the UI already displays clickable Page References chips from the returned sources metadata). "
-            "Organize the summary using these Markdown headings (omit any item not present in CONTEXT):\n"
-            "## Material & Alloy Grades\n"
-            "## Key Chemical & Mechanical Properties\n"
-            "## Heat Treatment & Testing Standards\n"
-            "## Engineering Highlights"
+            "Summarize ONLY facts explicitly written in the provided CONTEXT using 4 concise bullet points: "
+            "(1) Standard Designation & Scope, "
+            "(2) Covered Grades, Product Forms & Intended Service (explicitly extract Clause 1.1's intended service, e.g. high-temperature and general corrosive service), "
+            "(3) Chemical & Mechanical Requirements Overview, and "
+            "(4) Heat Treatment, Testing & Certification (name the actual tables such as Table 1 and Table 4 along with mandatory hydrostatic/nondestructive electric and flattening tests). "
+            "Never invent heat-treatment states like 'as-rolled' or 'as-tempered', "
+            "never guess element percentages from unaligned tables, and never emit inline '[Page X] [N]' citation tags."
         )
 
         messages = [
@@ -2468,7 +2576,7 @@ def summarize_document(document_id: int):
                 "content": (
                     f"Document: {doc['file_name']}\n\n"
                     f"CONTEXT:\n{context_text}\n\n"
-                    "Provide a concise, strictly grounded summary with zero repeated sentences and no bracketed citation spam."
+                    "Provide the 4 concise bullet points strictly grounded in CONTEXT."
                 ),
             },
         ]
@@ -2478,7 +2586,7 @@ def summarize_document(document_id: int):
             messages=messages,
             temperature=0.0,
             num_ctx=3072,
-            num_predict=650,
+            num_predict=500,
             repeat_penalty=1.25,
             top_k=20,
         )
@@ -2907,6 +3015,19 @@ def _extract_pdf_qual_fallbacks(
         t = re.sub(r"([A-Za-z]{2,})-\s+([a-z]{2,})", r"\1\2", t)
         return _clean_pdf_title_footnotes(" ".join(t.split()))
 
+    def _clean_met_cell_text(txt: str) -> str:
+        """Strip raw PDF clause headers and clipped trailing section numbers from Section 5 cells."""
+        t = _clean_clause_text(txt)
+        t = re.sub(
+            r"^(?:\d+(?:\.\d+)*\.?\s*(?:Grain\s+Size|Heat\s+Treatment|Workmanship,\s*Finish,\s*and\s*Appearance|Certification|Materials\s+and\s+Manufacture|Mechanical\s+Tests[^:]*)\s*[:—\-]?\s*)+",
+            "",
+            t,
+            flags=re.IGNORECASE,
+        )
+        t = re.sub(r"^(?:\d+\.\d+(?:\.\d+)?\s+)+", "", t)
+        t = re.sub(r"\s+\d+\.$", "", t)
+        return " ".join(t.split()).strip()
+
     def _find_clause_snippet(patterns: List[str], max_len: int = 340) -> tuple[str, int]:
         for pat in patterns:
             for pg, ptxt in pages_text:
@@ -2918,31 +3039,119 @@ def _extract_pdf_qual_fallbacks(
                     last_dot = snip.rfind(". ")
                     if last_dot >= max(80, m.end() - m.start()):
                         snip = snip[:last_dot + 1]
+                    snip = _clean_met_cell_text(snip)
                     if len(snip) >= 12:
                         return snip, pg
         return "", 0
 
+    def _has_in_pdf(pat: str) -> int:
+        for pg, ptxt in pages_text:
+            if re.search(pat, _clean_clause_text(ptxt), re.IGNORECASE):
+                return pg
+        return 0
+
+    clause_pages_found: set[int] = set()
     clause_fallbacks: Dict[str, tuple[str, int]] = {}
-    clause_fallbacks["5.1"] = _find_clause_snippet([
-        r"(?:6\.3|11\.3)\s+Grain\s+Size.{0,220}?(?:E\s*112|No\.\s*\d+|tubes|pipes)",
-        r"grain\s+size.{0,180}?(?:ASTM|E\s*112|No\.\s*\d+)",
-    ])
-    clause_fallbacks["5.4"] = _find_clause_snippet([
-        r"14\.\s*Workmanship,\s*Finish,\s*and\s*Appearance.{0,200}",
-        r"12\.1\s+Each\s+pipe\s+shall\s+be\s+subjected\s+to\s+the\s+nondestructive.{0,180}",
-    ])
-    clause_fallbacks["5.6"] = _find_clause_snippet([
-        r"(?:5\.2|6\.2)\s+Heat\s+Treatment.{0,380}?(?:1900|1040|anneal|quench|cool)",
-        r"solution\s+annealed.{0,160}",
-    ], max_len=380)
-    clause_fallbacks["5.7"] = _find_clause_snippet([
-        r"6\.1\.7\s+The\s+pipe\s+shall\s+be\s+free\s+of\s+scale.{0,180}",
-        r"free\s+of\s+scale.{0,160}?(?:pickling|blasting|surface)",
-    ])
-    clause_fallbacks["5.8"] = _find_clause_snippet([
-        r"16\.\s*Certif\w*.{0,220}?A\s*999/A\s*999M",
-        r"(?:4\.1\.9|certification).{0,180}?A\s*999/A\s*999M",
-    ])
+
+    # 5.1 Austenite grain size
+    pg_gs = _has_in_pdf(r"(?:6\.3|11\.3)\s+Grain\s+Size") or _has_in_pdf(r"ASTM\s*E\s*112|Test\s+Methods\s+E\s*112")
+    if pg_gs:
+        clause_pages_found.add(pg_gs)
+        is_h_grade = bool(matched_grade and re.search(r"H\b|S32615", matched_grade, re.IGNORECASE))
+        if not is_h_grade and _has_in_pdf(r"304H.*316H|TP309H.*TP310H|S32615"):
+            g_label = matched_grade or "the selected grade"
+            clause_fallbacks["5.1"] = (
+                f"Not mandated for standard Grade {g_label}. Per Clause 6.3 (ASTM E 112), grain size No. 7 or coarser "
+                "applies to H-grades (304H, 316H, 321H, 347H, 348H); No. 6 or coarser to TP309H/TP310H; No. 3 or finer to UNS S32615.",
+                pg_gs,
+            )
+        else:
+            clause_fallbacks["5.1"] = _find_clause_snippet([
+                r"(?:6\.3|11\.3)\s+Grain\s+Size.{0,220}?(?:E\s*112|No\.\s*\d+|tubes|pipes)",
+                r"grain\s+size.{0,180}?(?:ASTM|E\s*112|No\.\s*\d+)",
+            ])
+
+    # 5.3 Microstructure (only for austenitic stainless steel standards with Heat Treatment clause, or explicit Microstructure clause)
+    pg_ht = _has_in_pdf(r"(?:5\.2|6\.2)\s+Heat\s+Treatment") or _has_in_pdf(r"1900\s*°?\s*F\s*\[?\s*1040\s*°?\s*C")
+    if pg_ht:
+        clause_pages_found.add(pg_ht)
+    if re.search(r"austenitic\s+stainless\s+steel", p1_text, re.IGNORECASE) and pg_ht:
+        clause_fallbacks["5.3"] = (
+            "Austenitic stainless steel microstructure; solution annealed and quenched/rapidly cooled at a rate sufficient to prevent reprecipitation of carbides.",
+            pg_ht,
+        )
+    else:
+        ms_snip, ms_pg = _find_clause_snippet([r"(?:microstructure|metallography)\s*[:—\-].{15,220}"])
+        if ms_snip:
+            clause_fallbacks["5.3"] = (ms_snip, ms_pg)
+
+    # 5.4 Freedom from defects (11.1 tension, 11.2 flattening/guided bend, 12.1 hydrostatic/nondestructive)
+    pg_11 = _has_in_pdf(r"11\.1\b.{0,40}tension|11\.2\s+Flattening")
+    pg_12 = _has_in_pdf(r"12\.1\s+Each\s+pipe\s+shall\s+be\s+subjected")
+    if pg_11:
+        clause_pages_found.add(pg_11)
+    if pg_12:
+        clause_pages_found.add(pg_12)
+    if pg_11 or pg_12:
+        defect_parts: List[str] = []
+        if _has_in_pdf(r"11\.1\b.{0,40}tension"):
+            defect_parts.append("tension test (Clause 11.1)")
+        if _has_in_pdf(r"11\.2\s+Flattening|transverse-guided\s+bend"):
+            defect_parts.append("flattening or transverse-guided bend test (Clause 11.2)")
+        if pg_12:
+            defect_parts.append("100% hydrostatic or nondestructive electric test per Specification A 999/A 999M (Clause 12.1)")
+        if defect_parts:
+            clause_fallbacks["5.4"] = (
+                "Subjected to " + ", ".join(defect_parts[:-1]) + (", and " if len(defect_parts) > 1 else "") + defect_parts[-1] + ".",
+                pg_12 or pg_11,
+            )
+
+    # 5.6 Heat treatment condition as supplied
+    if pg_ht and _has_in_pdf(r"1900\s*°?\s*F\s*\[?\s*1040\s*°?\s*C"):
+        clause_fallbacks["5.6"] = (
+            "Furnished in the heat-treated condition: heated to a minimum temperature of 1900°F [1040°C] and quenched in water or rapidly cooled by other means (Clause 5.2.1 & Table 2).",
+            pg_ht,
+        )
+    else:
+        clause_fallbacks["5.6"] = _find_clause_snippet([
+            r"(?:5\.2|6\.2)\s+Heat\s+Treatment.{0,380}?(?:1900|1040|anneal|quench|cool)",
+            r"solution\s+annealed.{0,160}",
+        ], max_len=380)
+
+    # 5.7 Surface condition as supplied (Clause 6.1.7 cleanliness + Clause 14.1 workmanship/grinding)
+    pg_surf = _has_in_pdf(r"6\.1\.7\s+The\s+pipe\s+shall\s+be\s+free\s+of\s+scale")
+    pg_work = _has_in_pdf(r"14\.\s*Workmanship,\s*Finish,\s*and\s*Appearance")
+    if pg_surf:
+        clause_pages_found.add(pg_surf)
+    if pg_work:
+        clause_pages_found.add(pg_work)
+    if pg_surf or pg_work:
+        surf_parts: List[str] = []
+        if pg_surf:
+            surf_parts.append(
+                "Free of scale and contaminating exogenous iron particles; pickling, blasting, or surface finishing is not mandatory when bright annealed, and passivation may be specified (Clause 6.1.7)."
+            )
+        if pg_work:
+            surf_parts.append(
+                "Reasonably straight with a workmanlike finish; imperfections may be removed by grinding provided wall thickness remains within Section 9 of A 999/A 999M (Clause 14.1)."
+            )
+        clause_fallbacks["5.7"] = (" ".join(surf_parts), pg_surf or pg_work)
+
+    # 5.8 Test Certificate (Clauses 4.1.9 & 16.1)
+    pg_cert = _has_in_pdf(r"16\.\s*Certif\w*")
+    if pg_cert:
+        clause_pages_found.add(pg_cert)
+        if _has_in_pdf(r"A\s*999/A\s*999M") and _has_in_pdf(r"hydrostatically\s+tested"):
+            c_ref = "Clauses 4.1.9 & 16.1" if _has_in_pdf(r"4\.1\.9") else "Clause 16.1"
+            clause_fallbacks["5.8"] = (
+                f"Test report / certification required per Specification A 999/A 999M, stating whether hydrostatic or nondestructive electric testing was performed ({c_ref}).",
+                pg_cert,
+            )
+    if "5.8" not in clause_fallbacks:
+        clause_fallbacks["5.8"] = _find_clause_snippet([
+            r"16\.\s*Certif\w*.{0,220}?A\s*999/A\s*999M",
+            r"(?:4\.1\.9|certification).{0,180}?A\s*999/A\s*999M",
+        ])
 
     # Grounded equivalents from PDF cross-references
     grounded_eqs: List[Dict[str, Any]] = []
@@ -2996,8 +3205,133 @@ def _extract_pdf_qual_fallbacks(
         "clause_fallbacks": clause_fallbacks,
         "grounded_eqs": grounded_eqs,
         "ctx_qual": "\n\n".join(ctx_parts)[:3800],
-        "used_pages": used_pages,
+        "used_pages": used_pages | clause_pages_found,
     }
+
+
+def _fetch_missing_equivalents_from_web(
+    standard_code: str,
+    grade: str,
+    model: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Query DuckDuckGo via ddgs (8s timeout, 2-query fallback) and parse equivalents via Ollama JSON."""
+    g_clean = (grade or standard_code or "").strip()
+    if not g_clean:
+        return []
+    queries = [
+        f"{g_clean} stainless steel equivalent grades DIN EN JIS IS BS UNS ASME",
+        f'"{g_clean}" equivalent material DIN 1.4301 JIS SUS304 BS 304S31',
+    ]
+
+    results: List[Dict[str, Any]] = []
+    try:
+        from ddgs import DDGS
+        with DDGS(timeout=8) as ddgs:
+            for q in queries:
+                batch = list(ddgs.text(q, max_results=6))
+                if batch:
+                    results.extend(batch)
+                    break
+    except Exception as exc:
+        print(f"[WebEnrich] ddgs lookup skipped ({exc})")
+        return []
+
+    print(f"[WebEnrich] grade={g_clean} hits={len(results)}")
+    snippets: List[str] = []
+    for res in results:
+        title = str(res.get("title") or "").strip()
+        body = str(res.get("body") or "").strip()
+        if title or body:
+            snippets.append(f"- {title}: {body}")
+
+    if not snippets:
+        return []
+
+    resolved_model = model
+    if not resolved_model:
+        try:
+            st = get_local_ollama_status()
+            if st.get("running") and st.get("active_model"):
+                resolved_model = st["active_model"]
+        except Exception:
+            resolved_model = None
+    if not resolved_model:
+        return []
+
+    prompt_text = "\n".join(snippets)[:2400]
+    sys_msg = (
+        "You are a Metallurgical Standards Engineer. Extract international equivalent steel grades "
+        "from the web search snippets into strict JSON:\n"
+        '{"equivalents": [{"country": "Germany / Europe", "standard_body": "DIN / EN / Werkstoff", "equivalent_grade": "1.4301 / X5CrNi18-10"}]}\n'
+        "Rules:\n"
+        "- Output COMPLETE official grade designations (e.g. '304S31' for BS, '04Cr18Ni10' for IS, 'SUS 304' for JIS, '1.4301 / X5CrNi18-10' for DIN / EN / Werkstoff). NEVER output truncated codes like '304S'.\n"
+        "- Combine DIN, EN, and Werkstoff (e.g. 1.4301 / X5CrNi18-10) into ONE entry instead of repeating 1.4301.\n"
+        f"- NEVER include the primary source standard/grade itself (do NOT list {grade} or {standard_code}).\n"
+        "- Omit any entry with missing or '—' values."
+    )
+    try:
+        raw_out = _call_ollama_chat(
+            model=resolved_model,
+            messages=[
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": f"TARGET: {grade} ({standard_code})\n\nSNIPPETS:\n{prompt_text}"},
+            ],
+            format_schema="json",
+            temperature=0.0,
+            num_ctx=2048,
+            num_predict=600,
+        )
+        parsed = json.loads(_repair_truncated_json(raw_out))
+        raw_eqs = parsed.get("equivalents") or []
+    except Exception as exc:
+        print(f"[WebEnrich] Ollama parse skipped ({exc})")
+        return []
+
+    primary_grade_low = (grade or "").strip().lower()
+    cleaned: List[Dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    seen_core_grades: set[str] = set()
+    for item in raw_eqs:
+        if not isinstance(item, dict):
+            continue
+        country = str(item.get("country") or "").strip()
+        sb = str(item.get("standard_body") or "").strip()
+        eq_g = str(item.get("equivalent_grade") or item.get("grade") or "").strip()
+        if not country or not sb or not eq_g:
+            continue
+        if any(v in {"-", "—", "–", "...", "N/A", "n/a"} for v in (country, sb, eq_g)):
+            continue
+        # Reject truncated BS/grade codes like '304S' (digits followed only by trailing 'S')
+        if re.match(r"^\d{3,4}S$", eq_g, re.IGNORECASE):
+            continue
+        # Never list the primary PDF standard/grade as an external web equivalent
+        if "astm" in sb.lower() and (eq_g.lower() == primary_grade_low or "a 312" in eq_g.lower() or "a312" in eq_g.lower()):
+            continue
+        # Classify BS grades (e.g. 304S31, 316S31, 316S11) strictly as UK / BS; combine DIN / EN / Werkstoff
+        if re.search(r"\b\d{3}S\d{2}\b", eq_g, re.IGNORECASE):
+            country = "UK"
+            sb = "BS"
+        elif any(tok in sb.upper() for tok in ("DIN", "WERKSTOFF")) or re.match(
+            r"^(?:EN(?:\s*\d*)?|EN\s*/\s*DIN|DIN\s*/\s*EN)$", sb.strip(), re.IGNORECASE
+        ):
+            sb = "DIN / EN / Werkstoff"
+            country = country or "Germany / Europe"
+        core_tok = eq_g.split("/")[0].strip().lower()
+        if core_tok in seen_core_grades:
+            continue
+        key = (sb.lower(), eq_g.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        seen_core_grades.add(core_tok)
+        cleaned.append({
+            "country": country,
+            "standard_body": sb,
+            "grade": eq_g,
+            "source_page": 0,
+            "verification_status": "Enriched (Web Reference)",
+        })
+    return cleaned
 
 
 @app.post("/documents/{document_id}/report")
@@ -3037,12 +3371,28 @@ def generate_document_report(
             except Exception as exc:
                 print(f"[Report] Deterministic table extraction warning: {exc}")
 
-        # --- 2. Focused LLM Context Selection (<= 3,800 chars) + Deterministic Clause Guardrails ---
+        # --- 2. Diverse Chunk Retrieval (top-8, max 2/page) + Deterministic Clause Guardrails ---
         p1_chunks = [c for c in all_chunks if c.get("page_number") == 1][:2]
+        search_q = topic or "scope chemical composition tensile yield strength elongation charpy heat treatment certification"
+        try:
+            raw_ret = retrieve_adaptive_context(document_id, search_q, top_k=16)
+        except Exception:
+            raw_ret = []
+        diverse_chunks: List[Dict[str, Any]] = []
+        div_pg_counts: Dict[int, int] = {}
+        for ch in raw_ret:
+            pg = int(ch.get("page_number") or 0)
+            if div_pg_counts.get(pg, 0) >= 2:
+                continue
+            div_pg_counts[pg] = div_pg_counts.get(pg, 0) + 1
+            diverse_chunks.append(ch)
+            if len(diverse_chunks) >= 8:
+                break
+
         qual_meta = _extract_pdf_qual_fallbacks(
             pdf_path_str,
             all_chunks,
-            matched_grade=det_tables.get("matched_grade") or "",
+            matched_grade=det_tables.get("matched_grade") or topic or "",
             matched_uns=det_tables.get("matched_uns") or "",
         )
         qual_keywords = (
@@ -3083,7 +3433,7 @@ def generate_document_report(
             for r in (det_tables["chemical_composition"] + det_tables["mechanical_properties"])
             if int(r.get("source_page") or 0) > 0
         }
-        selected_map: Dict[int, Dict[str, Any]] = {ch["id"]: ch for ch in qual_chunks}
+        selected_map: Dict[int, Dict[str, Any]] = {ch["id"]: ch for ch in (qual_chunks + diverse_chunks)}
         for ch in all_chunks:
             if ch.get("page_number") in (det_pages | qual_meta["used_pages"]) and ch["id"] not in selected_map:
                 selected_map[ch["id"]] = ch
@@ -3096,8 +3446,18 @@ def generate_document_report(
         if det_tables.get("matched_uns") and det_tables["matched_uns"] not in grade_label:
             grade_label = f"{grade_label} (UNS {det_tables['matched_uns']})".strip()
         topic_line = f"FOCUS TOPIC / GRADE: {grade_label}\n" if grade_label else ""
-        ctx_qual = qual_meta["ctx_qual"] or _format_chunks_context(qual_chunks)[:3800]
+        if qual_meta["ctx_qual"] and len(qual_meta["ctx_qual"]) >= 800 and not topic:
+            ctx_qual = qual_meta["ctx_qual"][:3800]
+        elif diverse_chunks and not qual_meta["designation"]:
+            ctx_qual = _format_chunks_context(p1_chunks + diverse_chunks)[:3800]
+        else:
+            ctx_qual = qual_meta["ctx_qual"] or _format_chunks_context(qual_chunks + diverse_chunks)[:3800]
 
+        mech_prompt_hint = (
+            ""
+            if det_tables["mechanical_properties"]
+            else '  "mechanical_properties": [{"property_name": "Yield Strength", "min_val": "36 ksi", "max_val": "—", "unit": "", "source_page": 1}],\n'
+        )
         sys_prompt_qual = (
             "You are a Senior Metallurgical Specification Engineer. "
             "Extract ONLY factual Scope (1. Scope), Metallurgical Properties (5.1-5.8), and Equivalent Specifications (6. Equivalent Specifications) "
@@ -3109,6 +3469,7 @@ def generate_document_report(
             '  "colour": "—",\n'
             '  "header_equivalents": [{"spec": "grade or spec", "standard": "standard body"}],\n'
             '  "composition_footnote": "",\n'
+            + mech_prompt_hint +
             '  "metallurgical_properties": [{"clause": "5.1", "parameter": "Austenite grain size", "requirement": "concise factual requirement from PDF or Not specified in source document.", "source_page": 0}],\n'
             '  "equivalent_specifications": [{"country": "USA", "standard_body": "ASME", "equivalent_grade": "SA-312", "source_page": 1}]\n'
             "}\n"
@@ -3121,7 +3482,7 @@ def generate_document_report(
             "5.6 Heat treatment condition as supplied, 5.7 Surface condition as supplied, "
             "5.8 Test Certificate.\n"
             "  Use 'Not specified in source document.' (source_page: 0) ONLY when no clause exists in the PDF.\n"
-            "- equivalent_specifications: Keep country, standard_body, and equivalent_grade cleanly separated (e.g. USA | ASME | SA-312, USA | UNS | S30400)."
+            "- equivalent_specifications: Include ONLY genuine metallurgical standards (ASME, UNS, DIN/EN, JIS, IS, BS, GB, AFNOR) printed in the PDF—NEVER report titles like NIST NCSTAR or single-letter codes."
         )
         msg_qual = [
             {"role": "system", "content": sys_prompt_qual},
@@ -3207,22 +3568,47 @@ def generate_document_report(
             for eq in eq_raw:
                 if isinstance(eq, dict):
                     g_val = str(eq.get("equivalent_grade") or eq.get("grade") or "").strip()
-                    if not g_val or g_val in {"-", "—", "–", "N/A", "n/a"}:
+                    sb_val = str(eq.get("standard_body") or "—").strip()
+                    if (
+                        not g_val
+                        or g_val in {"-", "—", "–", "N/A", "n/a"}
+                        or not _is_valid_grade_code(g_val)
+                        or re.search(r"\b(?:NIST|NCSTAR)\b", f"{sb_val} {g_val}", re.IGNORECASE)
+                    ):
                         continue
                     norm_eq.append(
                         EquivalentSpecificationItem(
                             country=str(eq.get("country") or "—").strip(),
-                            standard_body=str(eq.get("standard_body") or "—").strip(),
+                            standard_body=sb_val,
                             grade=g_val,
                             source_page=int(eq.get("source_page") or 0),
                         )
                     )
+            mech_raw = raw_dict.get("mechanical_properties") or []
+            norm_mech: List[MechanicalPropertyItem] = []
+            if isinstance(mech_raw, list):
+                for m_item in mech_raw:
+                    if isinstance(m_item, dict) and str(m_item.get("property_name") or "").strip():
+                        mn_v = str(m_item.get("min_val") or "—").strip() or "—"
+                        mx_v = str(m_item.get("max_val") or "—").strip() or "—"
+                        if mn_v == "—" and mx_v == "—":
+                            continue
+                        norm_mech.append(
+                            MechanicalPropertyItem(
+                                property_name=str(m_item.get("property_name")).strip(),
+                                min_val=mn_v,
+                                max_val=mx_v,
+                                unit=str(m_item.get("unit") or "").strip(),
+                                source_page=int(m_item.get("source_page") or 0),
+                            )
+                        )
             return ReportQualitativeSchema(
                 scope_description=str(raw_dict.get("scope_description") or ""),
                 material_code=str(raw_dict.get("standard_code") or raw_dict.get("material_code") or "Not specified in source document"),
                 colour_code=str(raw_dict.get("colour") or raw_dict.get("colour_code") or "—"),
                 equivalent_header_specs=norm_hdrs,
                 composition_footnote=str(raw_dict.get("composition_footnote") or ""),
+                mechanical_properties=norm_mech,
                 metallurgical_properties=norm_met,
                 equivalent_specifications=norm_eq,
             )
@@ -3238,9 +3624,58 @@ def generate_document_report(
                 metallurgical_properties=_default_metallurgical_fallback(),
             )
 
-        # Merge deterministic Chemical & Mechanical tables with qualitative LLM output
+        # Merge deterministic Chemical & Mechanical tables with qualitative LLM / prose fallback
         chem_items = [ChemicalCompositionItem(**c) for c in det_tables["chemical_composition"]]
         mech_items = [MechanicalPropertyItem(**m) for m in det_tables["mechanical_properties"]]
+        if not mech_items and qual_obj.mechanical_properties:
+            mech_items = qual_obj.mechanical_properties
+        if not mech_items:
+            # Topic-grounded prose fallback across diverse_chunks + topic-matched body chunks
+            topic_pats = _build_grade_patterns(_expand_grade_hint(topic)) if topic else []
+            extra_topic_chunks: List[Dict[str, Any]] = []
+            if topic_pats:
+                scored_t: List[tuple[int, Dict[str, Any]]] = []
+                for ch in all_chunks:
+                    c_txt = ch.get("content") or ""
+                    if any(p.search(c_txt) for p in topic_pats) and re.search(r"\b(?:ksi|mpa|lbf|ft[\s·\-]*lbf|hb|hrc)\b", c_txt, re.I):
+                        sc = len(re.findall(r"\b(?:ksi|mpa|lbf|ft[\s·\-]*lbf)\b", c_txt, re.I))
+                        if "figure " in c_txt.lower()[:300]:
+                            sc -= 2
+                        scored_t.append((sc, ch))
+                scored_t.sort(key=lambda pair: (-pair[0], pair[1].get("page_number") or 10**9))
+                extra_topic_chunks = [pair[1] for pair in scored_t[:6]]
+
+            seen_scan_ids = {x["id"] for x in extra_topic_chunks}
+            scan_chunks = extra_topic_chunks + [c for c in (diverse_chunks or selected_chunks or all_chunks[:8]) if c["id"] not in seen_scan_ids]
+            seen_props: set[str] = set()
+            prose_patterns = [
+                ("Yield Strength", r"(?:Fy\s*=\s*|YP\s*[>=]\s*|yield\s+(?:strength|point)[^.\n]{0,45}?)(\d[\d,]*(?:\.\d+)?(?:\s*(?:to|-|–)\s*\d[\d,]*(?:\.\d+)?)?\s*(?:ksi|MPa))"),
+                ("Tensile Strength", r"(?:tensile\s+strength|TS\s*=)[^.\n]{0,45}?(\(?\d[\d,]*(?:\.\d+)?(?:\s*[±\-–]+\s*\d[\d,]*(?:\.\d+)?)?\)?\s*(?:ksi|MPa|lbf|kips))"),
+                ("Elongation", r"(?:elongation[^.\n]{0,40}?)(\d+(?:\.\d+)?(?:\s*(?:to|-|–)\s*\d+(?:\.\d+)?)?\s*%)"),
+                ("Impact Energy (Charpy V-Notch)", r"(?:Charpy\s+V-notch|absorbed\s+energy).{0,75}?(\(?\d+(?:\.\d+)?(?:\s*[±\-–]+\s*\d+(?:\.\d+)?)?\)?\s*(?:ft[\s·\-]*lbf|J))"),
+            ]
+            for ch in scan_chunks:
+                txt = " ".join((ch.get("content") or "").split())
+                pg = int(ch.get("page_number") or 0)
+                for p_name, pat in prose_patterns:
+                    if p_name in seen_props:
+                        continue
+                    for m_p in re.finditer(pat, txt, re.IGNORECASE):
+                        if topic_pats:
+                            win = txt[max(0, m_p.start() - 200):min(len(txt), m_p.end() + 200)]
+                            if not any(tp.search(win) for tp in topic_pats):
+                                continue
+                        seen_props.add(p_name)
+                        mech_items.append(
+                            MechanicalPropertyItem(
+                                property_name=p_name,
+                                min_val=m_p.group(1).strip(),
+                                max_val="—",
+                                unit="",
+                                source_page=pg,
+                            )
+                        )
+                        break
 
         header_specs = qual_obj.equivalent_header_specs[:5]
         if not header_specs and det_tables["other_grades"]:
@@ -3252,17 +3687,20 @@ def generate_document_report(
 
         m_grade = (det_tables.get("matched_grade") or "").strip()
         m_uns = (det_tables.get("matched_uns") or "").strip()
-        resolved_code = _clean_pdf_title_footnotes((qual_obj.material_code or "").strip())
+        resolved_code = _clean_pdf_title_footnotes((qual_obj.material_code or "").replace("|", " ").strip())
         if (not resolved_code or resolved_code.lower().startswith("not specified")) and m_grade:
             resolved_code = m_grade
         if m_grade:
             grade_re = re.compile(rf"(?<![A-Za-z0-9]){re.escape(m_grade)}(?![A-Za-z0-9])", re.IGNORECASE)
             if not grade_re.search(resolved_code):
                 resolved_code = f"{m_grade} — {resolved_code}" if resolved_code and not resolved_code.lower().startswith("not specified") else m_grade
+        elif topic and topic.lower() not in resolved_code.lower():
+            resolved_code = f"{topic} — {resolved_code}" if resolved_code and not resolved_code.lower().startswith("not specified") else topic
         if m_uns and m_uns.upper() not in resolved_code.upper():
             resolved_code = f"{resolved_code} (UNS {m_uns})" if resolved_code else f"UNS {m_uns}"
         if qual_meta["designation"] and qual_meta["designation"] not in resolved_code and "astm" not in resolved_code.lower():
             resolved_code = f"{resolved_code} — ASTM {qual_meta['designation']}"
+        resolved_code = " ".join(resolved_code.replace("|", " ").split()).strip()
 
         # Post-Validation Guardrail for Metallurgical Properties (5.1-5.8): ban "...", "", < 4 chars
         canonical_met_labels = {
@@ -3276,23 +3714,25 @@ def generate_document_report(
             "5.8": "Test Certificate",
         }
         met_by_clause: Dict[str, MetallurgicalPropertyItem] = {}
+        # Prefer deterministic PDF-grounded clause mappings for 5.1, 5.3, 5.4, 5.6, 5.7, 5.8 when available
+        # so heading-to-body alignment is exact and free of raw PDF clause headers/trailing numbers.
         for mp in qual_obj.metallurgical_properties:
             c_m = re.match(r"^(5\.[1-8])(?:\b|[:.\-])", (mp.clause or "").strip())
             if not c_m:
                 continue
             ckey = c_m.group(1)
-            req = _clean_pdf_title_footnotes((mp.requirement or "").strip())
-            is_bad = (not req) or len(req) < 4 or ("..." in req) or (req in {"-", "—", "–"})
-            if is_bad:
-                fb_txt, fb_pg = qual_meta["clause_fallbacks"].get(ckey, ("", 0))
-                req = fb_txt if fb_txt else "Not specified in source document."
-                sp = fb_pg if fb_txt else 0
+            fb_txt, fb_pg = qual_meta["clause_fallbacks"].get(ckey, ("", 0))
+            if fb_txt:
+                req, sp = fb_txt, fb_pg
             else:
-                sp = int(mp.source_page or 0)
-                if req.lower().startswith("not specified") and ckey in qual_meta["clause_fallbacks"]:
-                    fb_txt, fb_pg = qual_meta["clause_fallbacks"][ckey]
-                    if fb_txt:
-                        req, sp = fb_txt, fb_pg
+                req = _clean_pdf_title_footnotes((mp.requirement or "").strip())
+                req = re.sub(r"^(?:\d+(?:\.\d+)*\.?\s*(?:Grain\s+Size|Heat\s+Treatment|Workmanship[^:]*|Certification)\s*[:—\-]?\s*)+", "", req, flags=re.IGNORECASE)
+                req = re.sub(r"\s+\d+\.$", "", req).strip()
+                is_bad = (not req) or len(req) < 4 or ("..." in req) or (req in {"-", "—", "–"})
+                if is_bad:
+                    req, sp = "Not specified in source document.", 0
+                else:
+                    sp = int(mp.source_page or 0)
             met_by_clause[ckey] = MetallurgicalPropertyItem(
                 clause=ckey,
                 parameter=canonical_met_labels[ckey],
@@ -3312,9 +3752,21 @@ def generate_document_report(
 
         final_met = [met_by_clause[k] for k in sorted(met_by_clause.keys())]
 
-        # Clean & merge Equivalent Specifications (keep ASME SA-312 separate from ASTM)
+        # Clean & merge Equivalent Specifications (PDF-extracted first, then optional web enrichment)
         final_eq: List[EquivalentSpecificationItem] = []
         seen_eq: set[tuple[str, str]] = set()
+        seen_eq_cores: set[str] = set()
+        primary_grade_low = (m_grade or topic or "").strip().lower()
+
+        def _is_primary_pdf_eq(sb_val: str, gr_val: str) -> bool:
+            if "astm" in sb_val.lower() and (
+                (primary_grade_low and gr_val.lower() == primary_grade_low)
+                or "a 312" in gr_val.lower()
+                or "a312" in gr_val.lower()
+            ):
+                return True
+            return False
+
         for eq in qual_obj.equivalent_specifications:
             sb = (eq.standard_body or "").strip()
             gr = (eq.grade or "").strip()
@@ -3323,19 +3775,84 @@ def generate_document_report(
             if sb.upper() == "ASTM" and gr.upper().startswith("ASME"):
                 gr = re.sub(r"^ASME\s+", "", gr, flags=re.IGNORECASE).strip()
                 sb = "ASME"
+            if _is_primary_pdf_eq(sb, gr):
+                continue
+            core_tok = gr.split("/")[0].strip().lower()
             key = (sb.lower(), gr.lower())
-            if key not in seen_eq:
+            if key not in seen_eq and core_tok not in seen_eq_cores:
                 seen_eq.add(key)
+                seen_eq_cores.add(core_tok)
                 final_eq.append(EquivalentSpecificationItem(country=eq.country, standard_body=sb, grade=gr, source_page=eq.source_page))
         for geq in qual_meta["grounded_eqs"]:
+            core_tok = geq["grade"].split("/")[0].strip().lower()
             key = (geq["standard_body"].lower(), geq["grade"].lower())
-            if key not in seen_eq:
+            if key not in seen_eq and core_tok not in seen_eq_cores:
                 seen_eq.add(key)
+                seen_eq_cores.add(core_tok)
                 final_eq.append(EquivalentSpecificationItem(**geq))
+
+        if (payload is None or payload.include_web_enrichment) and (m_grade or qual_meta["designation"]):
+            web_std = f"ASTM {qual_meta['designation']}" if qual_meta["designation"] else doc["file_name"].replace(".pdf", "")
+            web_eqs = _fetch_missing_equivalents_from_web(
+                standard_code=web_std,
+                grade=m_grade or topic or resolved_code,
+                model=status.get("active_model"),
+            )
+            for weq in web_eqs:
+                if _is_primary_pdf_eq(weq["standard_body"], weq["grade"]):
+                    continue
+                core_tok = weq["grade"].split("/")[0].strip().lower()
+                key = (weq["standard_body"].lower(), weq["grade"].lower())
+                if key not in seen_eq and core_tok not in seen_eq_cores:
+                    seen_eq.add(key)
+                    seen_eq_cores.add(core_tok)
+                    final_eq.append(EquivalentSpecificationItem(**weq))
+
+        # Fill all 5 columns of Section 1 header bar (Equivalent Spec. / As Per Standard) with 5 distinct standards
+        std_short = f"ASTM {qual_meta['designation'].split('–')[0].split('-')[0].strip()}" if qual_meta["designation"] else doc["file_name"].replace(".pdf", "")
+        merged_hdrs: List[EquivalentHeaderSpecItem] = []
+        seen_hdr_grades: set[str] = set()
+        if m_grade or topic:
+            primary_g = (m_grade or topic).strip()
+            merged_hdrs.append(EquivalentHeaderSpecItem(spec_code=primary_g, standard=std_short))
+            seen_hdr_grades.add(primary_g.lower())
+        for eq_item in final_eq:
+            if len(merged_hdrs) >= 5:
+                break
+            short_g = eq_item.grade.split("/")[0].strip()
+            if short_g.lower() in seen_hdr_grades:
+                continue
+            if "DIN" in eq_item.standard_body.upper() or "WERKSTOFF" in eq_item.standard_body.upper():
+                short_sb = "DIN / EN"
+            else:
+                short_sb = eq_item.standard_body.split("/")[0].strip()
+            seen_hdr_grades.add(short_g.lower())
+            merged_hdrs.append(EquivalentHeaderSpecItem(spec_code=short_g, standard=short_sb))
+        for h in header_specs:
+            if len(merged_hdrs) >= 5:
+                break
+            if h.spec_code and h.spec_code.lower() not in seen_hdr_grades:
+                seen_hdr_grades.add(h.spec_code.lower())
+                merged_hdrs.append(h)
+        header_specs = merged_hdrs[:5]
 
         clean_scope = _clean_pdf_title_footnotes(qual_obj.scope_description)
         if (not clean_scope or "..." in clean_scope or len(clean_scope) < 15) and qual_meta["scope_desc"]:
             clean_scope = qual_meta["scope_desc"]
+        # Format scope_description cleanly in specification prose when Page 1 designation/scope is known
+        raw_scope_body = re.sub(r"^(?:1\.1\s+)?This\s+specification\s+covers\s+", "", clean_scope, flags=re.IGNORECASE).strip().rstrip(".")
+        if qual_meta["designation"] and raw_scope_body and not clean_scope.lower().startswith("this standard ("):
+            std_full = f"ASTM {qual_meta['designation']}" if "astm" not in qual_meta["designation"].lower() else qual_meta["designation"]
+            grade_tag = f"Grade {m_grade} / UNS {m_uns}" if (m_grade and m_uns) else (f"Grade {m_grade}" if m_grade else "")
+            m_int = re.search(r"\s+(intended\s+for\s+.+)$", raw_scope_body, re.IGNORECASE)
+            if m_int and grade_tag:
+                prod_form = raw_scope_body[:m_int.start()].strip()
+                intended_part = m_int.group(1).strip()
+                clean_scope = f"This standard ({std_full}) prescribes the specifications and technical supply conditions for {prod_form} ({grade_tag}) {intended_part}."
+            elif grade_tag:
+                clean_scope = f"This standard ({std_full}) prescribes the specifications and technical supply conditions for {raw_scope_body} ({grade_tag})."
+            else:
+                clean_scope = f"This standard ({std_full}) prescribes the specifications and technical supply conditions for {raw_scope_body}."
 
         report_obj = ReportSchema(
             scope_description=clean_scope,
@@ -3554,11 +4071,35 @@ def chat_or_report_stream(payload: ChatRequest):
     if not question:
         raise HTTPException(400, "Question cannot be empty")
 
-    chunk_limit = 4 if payload.mode == "report" else 3
+    chunk_limit = 6
+    fetch_k = 12
     if payload.document_id is not None:
-        matches = retrieve_adaptive_context(payload.document_id, question, top_k=chunk_limit)
+        raw_matches = retrieve_adaptive_context(payload.document_id, question, top_k=fetch_k)
     else:
-        matches = retrieve_relevant_chunks(question, limit=chunk_limit)
+        raw_matches = retrieve_relevant_chunks(question, limit=fetch_k)
+
+    # Diversity filter: max 2 chunks per (document_id/file_name, page_number), up to 6 chunks total
+    page_counts: Dict[tuple[Any, Any], int] = {}
+    matches: List[Dict[str, Any]] = []
+    for m in raw_matches:
+        d_key = m.get("document_id") if m.get("document_id") is not None else (payload.document_id if payload.document_id is not None else m.get("file_name"))
+        pk = (d_key, m.get("page_number"))
+        if page_counts.get(pk, 0) >= 2:
+            continue
+        page_counts[pk] = page_counts.get(pk, 0) + 1
+        matches.append(m)
+        if len(matches) >= chunk_limit:
+            break
+
+    # Deduplicate UI Page References by (document_id, page_number)
+    seen_source_pages: set[tuple[Any, Any]] = set()
+    deduped_sources: List[Dict[str, Any]] = []
+    for m in matches:
+        d_key = m.get("document_id") if m.get("document_id") is not None else (payload.document_id if payload.document_id is not None else m.get("file_name"))
+        sk = (d_key, m.get("page_number"))
+        if sk not in seen_source_pages:
+            seen_source_pages.add(sk)
+            deduped_sources.append(m)
 
     status = get_local_ollama_status()
     if not status["running"]:
@@ -3566,14 +4107,22 @@ def chat_or_report_stream(payload: ChatRequest):
 
     matched_files = sorted(list({m["file_name"] for m in matches}))
     context_blocks = "\n\n".join([
-        f"[SOURCE {i+1} | PDF: {m['file_name']} | Page: {m['page_number']}]\n{m['content']}"
-        for i, m in enumerate(matches)
+        f"[PDF: {m['file_name']} | Page: {m['page_number']}]\n{m['content']}"
+        for m in matches
     ]) if matches else "No matching passages found."
+
+    strict_grounding_rules = (
+        "Never output internal tags like 'SOURCE 1', 'SOURCE 2', or 'SOURCE 3'—refer to pages naturally (e.g., 'On Page 84...'). "
+        "Never invent 'Note:' definitions explaining what percentages or columns mean unless explicitly stated in the PDF text. "
+        "If the retrieved text only covers a subset of requested grades (e.g., 36–50 ksi out of 36–100 ksi), "
+        "state clearly which grades are present on the retrieved pages rather than claiming the table covers all grades. "
+    )
 
     if payload.mode == "report":
         system_prompt = (
             "You are a strict technical specification extractor. "
             "Answer ONLY using facts explicitly stated in the provided CONTEXT. "
+            + strict_grounding_rules +
             "Never guess element names for numbers unless they appear in a clearly aligned Markdown table row, "
             "never invent heat-treatment states like 'as-rolled' or 'as-tempered', and never repeat sentences or bullet points. "
             "Do NOT use outside knowledge, do NOT invent edition years, applications, or 'References' sections, "
@@ -3591,6 +4140,7 @@ def chat_or_report_stream(payload: ChatRequest):
         system_prompt = (
             "You are a strict technical specification extractor. "
             "Answer ONLY using facts explicitly stated in the provided CONTEXT. "
+            + strict_grounding_rules +
             "Never guess element names for numbers unless they appear in a clearly aligned Markdown table row, "
             "never invent heat-treatment states like 'as-rolled' or 'as-tempered', and never repeat sentences or bullet points. "
             "Do NOT use outside knowledge, do NOT invent edition years, applications, or 'References' sections, "
@@ -3611,10 +4161,10 @@ def chat_or_report_stream(payload: ChatRequest):
     })
 
     def event_stream():
-        # Immediately send matched PDF names and chunks so UI renders source header right away
+        # Immediately send matched PDF names and deduplicated page references so UI renders source header right away
         yield json.dumps({
             "type": "sources",
-            "sources": matches,
+            "sources": deduped_sources,
             "matched_files": matched_files,
         }) + "\n"
 

@@ -218,7 +218,8 @@ def _build_docx_document(
         report_data.get("standard_code")
         or report_data.get("material_code")
         or "Not specified in source document"
-    )
+    ).replace("|", " ")
+    standard_code = " ".join(standard_code.split()).strip()
     colour_val = _clean_cell_str(report_data.get("colour") or report_data.get("colour_code") or "—") or "—"
     scope_desc = _clean_cell_str(report_data.get("scope_description") or "")
 
@@ -253,8 +254,8 @@ def _build_docx_document(
     _set_cell_text(merged_colour, colour_val, align=WD_ALIGN_PARAGRAPH.CENTER, size_pt=10)
 
     # Row 2 & 3: Equivalent Spec. & As Per Standard
-    _set_cell_text(scope_tbl.cell(2, 0), "Equivalent\nSpec.", align=WD_ALIGN_PARAGRAPH.CENTER, bold=True, size_pt=10)
-    _set_cell_text(scope_tbl.cell(3, 0), "As Per\nStandard", align=WD_ALIGN_PARAGRAPH.CENTER, bold=True, size_pt=10)
+    _set_cell_text(scope_tbl.cell(2, 0), "Equivalent Spec.", align=WD_ALIGN_PARAGRAPH.CENTER, bold=True, size_pt=10)
+    _set_cell_text(scope_tbl.cell(3, 0), "As Per Standard", align=WD_ALIGN_PARAGRAPH.CENTER, bold=True, size_pt=10)
     for col_idx in range(5):
         spec_obj = header_specs[col_idx] if col_idx < len(header_specs) else {}
         spec_txt = _clean_cell_str(spec_obj.get("spec") or spec_obj.get("spec_code") or "")
@@ -293,16 +294,42 @@ def _build_docx_document(
 
     # 3. CHEMICAL COMPOSITION:
     _add_section_heading(doc, "3. CHEMICAL COMPOSITION:")
-    std_label = file_name.replace(".pdf", "")
-    footnote = _clean_cell_str(report_data.get("composition_footnote") or "")
+    std_desig = _clean_cell_str(report_data.get("standard_designation") or "")
+    grade_only = _clean_cell_str(report_data.get("selected_grade_label") or "")
+    if not std_desig:
+        m_std = re.search(r"(ASTM\s+[A-Z]\s*\d+(?:/[A-Z]\s*\d+M?)?(?:\s*[-–]\s*\d+[a-z]?)?)", standard_code, re.IGNORECASE)
+        if m_std:
+            std_desig = m_std.group(1).strip()
+        else:
+            raw_fn = file_name.replace(".pdf", "")
+            raw_fn = re.sub(r";[A-Za-z0-9_]+$", "", raw_fn).replace("_", "/").strip(" /-_")
+            std_desig = raw_fn or "the source standard"
+    if not grade_only:
+        grade_only = standard_code
+        if std_desig and std_desig in grade_only:
+            grade_only = grade_only.replace(std_desig, "")
+            grade_only = re.sub(r"\s*[—–-]+\s*", " ", grade_only)
+            grade_only = " ".join(grade_only.split()).strip() or standard_code
+
+    has_chem_values = any(
+        (_clean_cell_str(item.get("min_val") or "—") not in {"", "-", "—", "–"})
+        or (_clean_cell_str(item.get("max_val") or "—") not in {"", "-", "—", "–"})
+        for item in chem_input
+    )
+    footnote = _clean_cell_str(report_data.get("composition_footnote") or "").replace("|", " ")
     if footnote and "6.1.1.1" not in footnote:
         chem_note_text = (
-            f"* {footnote} (Reference: {std_label}). However, when steels are procured as per other equivalent "
+            f"* {footnote} (Reference: {std_desig}). However, when steels are procured as per other equivalent "
             "specifications given above, the chemical composition should be as per the respective standards."
+        )
+    elif not has_chem_values:
+        chem_note_text = (
+            f"* Chemical composition limits are not specified in {std_desig} for {grade_only} "
+            "(source document provides mechanical/experimental property data only)."
         )
     else:
         chem_note_text = (
-            f"* Chemical composition indicated here is as per the values given in {std_label} for {standard_code}. "
+            f"* Chemical composition indicated here is as per the values given in {std_desig} for {grade_only}. "
             "However, when steels are procured as per other equivalent specifications given above, the chemical "
             "composition should be as per the respective standards."
         )
@@ -421,10 +448,10 @@ def _build_docx_document(
         _set_cell_text(met_tbl.cell(idx, 0), label, align=WD_ALIGN_PARAGRAPH.LEFT, bold=True, size_pt=10)
         _set_cell_text(met_tbl.cell(idx, 1), req_text, align=WD_ALIGN_PARAGRAPH.LEFT, size_pt=10)
 
-    # 6. EQUIVALENT SPECIFICATIONS: (3-column table, widths [1.15, 2.75, 2.85])
+    # 6. EQUIVALENT SPECIFICATIONS: (3-column bordered table, widths [1.55, 2.45, 2.75] = 6.75 in)
     _add_section_heading(doc, "6. EQUIVALENT SPECIFICATIONS:")
     eq_rows: List[Dict[str, Any]] = report_data.get("equivalent_specifications") or []
-    eq_widths = [1.15, 2.75, 2.85]
+    eq_widths = [1.55, 2.45, 2.75]
     if eq_rows:
         eq_tbl = doc.add_table(rows=len(eq_rows) + 1, cols=3)
         eq_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -432,16 +459,25 @@ def _build_docx_document(
         _set_col_widths(eq_tbl, eq_widths)
         _prevent_row_split(eq_tbl.rows[0])
 
-        _set_cell_text(eq_tbl.cell(0, 0), "Country", align=WD_ALIGN_PARAGRAPH.LEFT, bold=True, size_pt=10)
-        _set_cell_text(eq_tbl.cell(0, 1), "Standard Body", align=WD_ALIGN_PARAGRAPH.LEFT, bold=True, size_pt=10)
-        _set_cell_text(eq_tbl.cell(0, 2), "Equivalent Grade", align=WD_ALIGN_PARAGRAPH.LEFT, bold=True, size_pt=10)
+        for col_i, hdr_lbl in enumerate(("Country", "Standard Body", "Equivalent Grade")):
+            c_hdr = eq_tbl.cell(0, col_i)
+            _set_cell_text(c_hdr, hdr_lbl, align=WD_ALIGN_PARAGRAPH.LEFT, bold=True, size_pt=10)
+            _set_cell_padding(c_hdr, top=75, bottom=75, left=110, right=110)
 
         for idx, item in enumerate(eq_rows, start=1):
             _prevent_row_split(eq_tbl.rows[idx])
             grade_val = _clean_cell_str(item.get("equivalent_grade") or item.get("grade") or "—")
-            _set_cell_text(eq_tbl.cell(idx, 0), _clean_cell_str(item.get("country") or "—"), size_pt=10)
-            _set_cell_text(eq_tbl.cell(idx, 1), _clean_cell_str(item.get("standard_body") or "—"), size_pt=10)
-            _set_cell_text(eq_tbl.cell(idx, 2), grade_val, size_pt=10)
+            vals = (
+                _clean_cell_str(item.get("country") or "—"),
+                _clean_cell_str(item.get("standard_body") or "—"),
+                grade_val,
+            )
+            for col_i, val_txt in enumerate(vals):
+                cell = eq_tbl.cell(idx, col_i)
+                _set_cell_text(cell, val_txt, align=WD_ALIGN_PARAGRAPH.LEFT, size_pt=10)
+                _set_cell_padding(cell, top=75, bottom=75, left=110, right=110)
+                cell.paragraphs[0].paragraph_format.space_before = Pt(2)
+                cell.paragraphs[0].paragraph_format.space_after = Pt(2)
     else:
         empty_eq_tbl = doc.add_table(rows=1, cols=3)
         empty_eq_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
@@ -455,17 +491,64 @@ def _build_docx_document(
             size_pt=10,
         )
 
-    # Appendix line (no trailing blank page break)
+    # Appendix: Source Verification Summary (no trailing blank page break)
     pages_analyzed = report_data.get("pages_analyzed") or []
     pages_str = ", ".join(str(p) for p in pages_analyzed) if pages_analyzed else "N/A"
+    p_app_hdr = doc.add_paragraph()
+    p_app_hdr.paragraph_format.space_before = Pt(10)
+    p_app_hdr.paragraph_format.space_after = Pt(3)
+    r_app_title = p_app_hdr.add_run("APPENDIX: SOURCE VERIFICATION SUMMARY")
+    _set_run_font(r_app_title, size_pt=10, bold=True)
+
     p_app = doc.add_paragraph()
-    p_app.paragraph_format.space_before = Pt(10)
-    p_app.paragraph_format.space_after = Pt(0)
+    p_app.paragraph_format.space_before = Pt(0)
+    p_app.paragraph_format.space_after = Pt(4)
     r_app_lbl = p_app.add_run("Verified Source Document: ")
     _set_run_font(r_app_lbl, size_pt=9, bold=True)
     doc_meta = f" (ID: {document_id}, {page_count or '?'} pages)" if document_id is not None else ""
     r_app_val = p_app.add_run(f"{file_name}{doc_meta}  |  Pages Analyzed: {pages_str}")
     _set_run_font(r_app_val, size_pt=9)
+
+    ver_rows: List[tuple[str, str, str]] = []
+    for c_item in (report_data.get("chemical_composition") or [])[:1]:
+        pg = int(c_item.get("source_page") or 0)
+        st = str(c_item.get("verification_status") or "")
+        if pg > 0 and st == "Verified":
+            ver_rows.append(("Section 2: Chemical Composition", f"Grade {grade_only}", f"Verified (PDF Page {pg})"))
+    for m_item in report_data.get("mechanical_properties") or []:
+        pg = int(m_item.get("source_page") or 0)
+        st = str(m_item.get("verification_status") or "")
+        if pg > 0 and st == "Verified":
+            ver_rows.append(("Section 4: Mechanical Properties", _clean_cell_str(m_item.get("property_name") or ""), f"Verified (PDF Page {pg})"))
+    for met_item in report_data.get("metallurgical_properties") or []:
+        req_t = _clean_cell_str(met_item.get("requirement") or "")
+        pg = int(met_item.get("source_page") or 0)
+        st = str(met_item.get("verification_status") or "")
+        if req_t and not req_t.lower().startswith("not specified") and pg > 0 and st == "Verified":
+            ver_rows.append(("Section 5: Metallurgical Properties", f"{met_item.get('clause', '')} {met_item.get('parameter', '')}".strip(), f"Verified (PDF Page {pg})"))
+    for eq_item in report_data.get("equivalent_specifications") or []:
+        eq_status = str(eq_item.get("verification_status") or "")
+        eq_pg = int(eq_item.get("source_page") or 0)
+        eq_lbl = f"{_clean_cell_str(eq_item.get('standard_body') or '')} {_clean_cell_str(eq_item.get('equivalent_grade') or eq_item.get('grade') or '')}".strip()
+        if "web" in eq_status.lower():
+            ver_rows.append(("Section 6: Equivalent Specifications", eq_lbl, "Enriched (Web Reference)"))
+        elif eq_pg > 0 and eq_status == "Verified":
+            ver_rows.append(("Section 6: Equivalent Specifications", eq_lbl, f"Verified (PDF Page {eq_pg})"))
+
+    if ver_rows:
+        app_tbl = doc.add_table(rows=len(ver_rows) + 1, cols=3)
+        app_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+        _apply_table_borders(app_tbl)
+        _set_col_widths(app_tbl, [2.15, 2.55, 2.05])
+        _prevent_row_split(app_tbl.rows[0])
+        _set_cell_text(app_tbl.cell(0, 0), "Section", align=WD_ALIGN_PARAGRAPH.LEFT, bold=True, size_pt=9)
+        _set_cell_text(app_tbl.cell(0, 1), "Item", align=WD_ALIGN_PARAGRAPH.LEFT, bold=True, size_pt=9)
+        _set_cell_text(app_tbl.cell(0, 2), "Verification Status", align=WD_ALIGN_PARAGRAPH.LEFT, bold=True, size_pt=9)
+        for idx, (sec_s, item_s, st_s) in enumerate(ver_rows, start=1):
+            _prevent_row_split(app_tbl.rows[idx])
+            _set_cell_text(app_tbl.cell(idx, 0), sec_s, size_pt=8)
+            _set_cell_text(app_tbl.cell(idx, 1), item_s, size_pt=8)
+            _set_cell_text(app_tbl.cell(idx, 2), st_s, size_pt=8)
 
     return doc
 
