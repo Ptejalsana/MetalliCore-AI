@@ -31,9 +31,25 @@ def _clean_cell_str(val: Any) -> str:
 
 
 def _dedupe_repeated_edition(text_val: str) -> str:
-    """Collapse consecutive repeated edition/standard tokens such as '01a 01a' -> '01a'."""
+    """Collapse repeated edition tokens and duplicate standard designations (e.g. 'A 312/A 312M - 01a — ASTM A 312/A 312M — 01a')."""
     cleaned = " ".join((text_val or "").split()).strip()
-    return re.sub(r"\b(\d{2,4}[a-z]?)(?:\s+\1)+\b", r"\1", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\b(\d{2,4}[a-z]?)(?:\s+\1)+\b", r"\1", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r"\s*[-–—]\s*(?:ASTM\s+)?([A-Z]\s*\d+(?:/[A-Z]\s*\d+M?)?)\s*[-–—]\s*(\d{2,4}[a-z]?)\s*[-–—]\s*(?:ASTM\s+)?\1\s*[-–—]\s*\2",
+        r" - \1 - \2",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    seen_cores: List[str] = []
+    kept_segs: List[str] = []
+    for seg in [s.strip() for s in re.split(r"\s*[—–]\s*", cleaned) if s.strip()]:
+        seg_no_astm = re.sub(r"\bASTM\b", "", seg, flags=re.IGNORECASE)
+        core = re.sub(r"[^a-z0-9]+", "", seg_no_astm.lower())
+        if core and any(core == prev or core in prev for prev in seen_cores):
+            continue
+        seen_cores.append(core)
+        kept_segs.append(seg)
+    return " — ".join(kept_segs) if kept_segs else cleaned
 
 
 def _set_run_font(run, size_pt: int = 10, bold: bool = False, italic: bool = False) -> None:
