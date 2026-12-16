@@ -254,6 +254,7 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth > 768);
   const [documents, setDocuments] = useState([]);
   const [selectedDocId, setSelectedDocId] = useState("");
+  const [searchAllDocs, setSearchAllDocs] = useState(false);
   const [sessions, setSessions] = useState(loadSessions);
   const [activeSessionId, setActiveSessionId] = useState(() => loadSessions()[0].id);
 
@@ -543,7 +544,8 @@ export default function App() {
   const handleStreamChat = async (questionText) => {
     const cleanQ = (questionText || "").trim();
     if (!cleanQ || loading) return;
-    if (!selectedDocId && documents.length === 0) {
+    const isAllMode = searchAllDocs && mode === "chat";
+    if (!isAllMode && !selectedDocId && documents.length === 0) {
       showToast("error", "Please upload a PDF first.");
       return;
     }
@@ -558,6 +560,7 @@ export default function App() {
       ...s,
       title: newTitle,
       docId: String(selectedDocId || ""),
+      searchAll: isAllMode,
       messages: [
         ...s.messages,
         { role: "user", content: cleanQ },
@@ -566,6 +569,7 @@ export default function App() {
           content: "",
           sources: [],
           docId: selectedDocId ? Number(selectedDocId) : null,
+          isSearchAll: isAllMode,
           topic: cleanQ,
         },
       ],
@@ -582,7 +586,8 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         signal: controller.signal,
         body: JSON.stringify({
-          document_id: selectedDocId ? Number(selectedDocId) : null,
+          document_id: isAllMode ? null : (selectedDocId ? Number(selectedDocId) : null),
+          search_all_documents: isAllMode,
           question: cleanQ,
           mode: "chat",
           history,
@@ -765,15 +770,46 @@ export default function App() {
               </div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                <div
+                  className={`mc-doc-row mc-all-pdfs-row ${searchAllDocs ? "active" : ""}`}
+                  onClick={() => setSearchAllDocs((v) => !v)}
+                  title="Search across all indexed PDFs in Chat Q&A (keeps selected PDF for Grade Spec Reports)"
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setSearchAllDocs((v) => !v);
+                    }
+                  }}
+                >
+                  <div className="mc-doc-info">
+                    <span className="mc-doc-title">All PDFs (Knowledge Base)</span>
+                    <span className="mc-doc-sub">
+                      <span>{documents.length} PDF{documents.length === 1 ? "" : "s"}</span>
+                      <span className={`mc-status-pill ${searchAllDocs ? "reindexed" : "unindexed"}`}>
+                        {searchAllDocs ? "Active" : "Chat Scope"}
+                      </span>
+                    </span>
+                  </div>
+                </div>
                 {documents.map((doc) => {
-                  const isActive = String(doc.id) === String(selectedDocId);
+                  const isActive = !searchAllDocs && String(doc.id) === String(selectedDocId);
+                  const isReportTarget = searchAllDocs && String(doc.id) === String(selectedDocId);
                   const badge = resolveDocBadge(doc, reindexingId, docIndexMeta);
                   return (
                     <div
                       key={doc.id}
                       className={`mc-doc-row ${isActive ? "active" : ""}`}
-                      onClick={() => setSelectedDocId(String(doc.id))}
-                      title={doc.file_name}
+                      onClick={() => {
+                        setSelectedDocId(String(doc.id));
+                        setSearchAllDocs(false);
+                      }}
+                      title={
+                        isReportTarget
+                          ? `${doc.file_name} (selected for Grade Spec Reports)`
+                          : doc.file_name
+                      }
                     >
                       <div className="mc-doc-info">
                         <span className="mc-doc-title">{doc.file_name}</span>
@@ -815,6 +851,7 @@ export default function App() {
                   onClick={() => {
                     setActiveSessionId(s.id);
                     if (s.docId) setSelectedDocId(s.docId);
+                    setSearchAllDocs(Boolean(s.searchAll));
                     setExpandedSource(null);
                     if (window.innerWidth <= 768) setSidebarOpen(false);
                   }}
@@ -868,11 +905,18 @@ export default function App() {
               </button>
             )}
             <span className="mc-brand">MetalliCore AI</span>
-            {selectedDoc && (
-              <span className="mc-doc-pill" title={selectedDoc.file_name}>
-                <span className="mc-status-dot" style={{ backgroundColor: "#10b981" }} />
-                <span className="mc-doc-pill-text">{selectedDoc.file_name}</span>
+            {searchAllDocs && mode === "chat" ? (
+              <span className="mc-doc-pill mc-doc-pill-all" title={`Searching all ${documents.length} indexed PDFs`}>
+                <span className="mc-status-dot" style={{ backgroundColor: "var(--accent)" }} />
+                <span className="mc-doc-pill-text">All PDFs ({documents.length})</span>
               </span>
+            ) : (
+              selectedDoc && (
+                <span className="mc-doc-pill" title={selectedDoc.file_name}>
+                  <span className="mc-status-dot" style={{ backgroundColor: "#10b981" }} />
+                  <span className="mc-doc-pill-text">{selectedDoc.file_name}</span>
+                </span>
+              )
             )}
           </div>
 
@@ -898,9 +942,11 @@ export default function App() {
               <div className="mc-empty">
                 <h1 className="mc-empty-title">What specification can I analyze?</h1>
                 <p className="mc-empty-sub">
-                  {selectedDoc
-                    ? `Active PDF: ${selectedDoc.file_name} (${selectedDoc.page_count} pages)`
-                    : "Upload a metallurgical standard or engineering PDF from the sidebar to begin."}
+                  {searchAllDocs && mode === "chat" && documents.length > 0
+                    ? `Searching across all ${documents.length} indexed PDFs in your Knowledge Base`
+                    : selectedDoc
+                      ? `Active PDF: ${selectedDoc.file_name} (${selectedDoc.page_count} pages)`
+                      : "Upload a metallurgical standard or engineering PDF from the sidebar to begin."}
                 </p>
                 <div className="mc-starter-grid">
                   {STARTER_PROMPTS.map((item, i) => (
@@ -909,7 +955,7 @@ export default function App() {
                       type="button"
                       className="mc-starter-chip"
                       onClick={() => handleStarterClick(item)}
-                      disabled={loading || !selectedDocId}
+                      disabled={loading || (item.mode === "report" ? !selectedDocId : (!selectedDocId && !searchAllDocs))}
                     >
                       {item.label}
                     </button>
@@ -974,14 +1020,21 @@ export default function App() {
                           {uniqueSources.map((s, sIdx) => {
                             const citeKey = `${msgKey}-s${sIdx}`;
                             const isOpen = expandedSource === citeKey;
+                            const isMultiDoc =
+                              Boolean(m.isSearchAll) ||
+                              new Set(uniqueSources.map((src) => src.document_id ?? src.file_name)).size > 1;
+                            const citeLabel = isMultiDoc
+                              ? `${s.file_name} — Page ${s.page_number}`
+                              : `Page ${s.page_number} · ${s.file_name}`;
                             return (
                               <button
                                 key={citeKey}
                                 type="button"
                                 className={`mc-cite-pill ${isOpen ? "active" : ""}`}
                                 onClick={() => setExpandedSource(isOpen ? null : citeKey)}
+                                title={citeLabel}
                               >
-                                Page {s.page_number} · {s.file_name}
+                                {citeLabel}
                               </button>
                             );
                           })}
@@ -1026,7 +1079,9 @@ export default function App() {
               placeholder={
                 mode === "report"
                   ? "Enter target grade (e.g., TP348, TP304, A36) or leave blank for full spec report..."
-                  : "Ask anything about your indexed metallurgical PDF..."
+                  : searchAllDocs
+                    ? `Ask across all ${documents.length} indexed PDFs...`
+                    : "Ask anything about your indexed metallurgical PDF..."
               }
             />
             <div className="mc-composer-bar">
@@ -1047,6 +1102,17 @@ export default function App() {
                     Grade Spec Report
                   </button>
                 </div>
+                {mode === "chat" && searchAllDocs && (
+                  <button
+                    type="button"
+                    className="mc-scope-pill"
+                    onClick={() => setSearchAllDocs(false)}
+                    title="Searching all PDFs — click to switch back to selected PDF"
+                  >
+                    <span>All PDFs</span>
+                    <span className="mc-scope-pill-x" aria-hidden="true">×</span>
+                  </button>
+                )}
                 {mode === "report" && (
                   <label className="mc-web-toggle">
                     <input
@@ -1067,7 +1133,11 @@ export default function App() {
                 <button
                   type="submit"
                   className="mc-send-btn"
-                  disabled={loading || (mode === "chat" && !input.trim()) || !selectedDocId}
+                  disabled={
+                    loading ||
+                    (mode === "chat" && !input.trim()) ||
+                    (mode === "report" ? !selectedDocId : (!selectedDocId && !(searchAllDocs && documents.length > 0)))
+                  }
                 >
                   {loading ? <span className="mc-spinner" /> : mode === "report" ? "Generate" : "Send"}
                 </button>

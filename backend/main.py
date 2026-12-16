@@ -10,7 +10,7 @@ import urllib.error
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Union
 
 import pymupdf
 import httpx
@@ -1601,7 +1601,7 @@ def retrieve_relevant_chunks(query: str, limit: int = 4) -> List[Dict[str, Any]]
     with engine.connect() as connection:
         result = connection.execute(
             text(f"""
-                SELECT dc.id, dc.page_number, LEFT(dc.content, 850) AS content, md.file_name,
+                SELECT dc.id, dc.document_id, dc.page_number, LEFT(dc.content, 850) AS content, md.file_name,
                        ts_rank_cd(
                            to_tsvector('english', dc.content),
                            to_tsquery('english', :or_q)
@@ -1655,7 +1655,8 @@ class ChatRequest(BaseModel):
     question: str
     history: Optional[List[ChatMessage]] = []
     mode: str = "chat"
-    document_id: Optional[int] = None
+    document_id: Optional[Union[int, str]] = None
+    search_all_documents: bool = False
 
 
 class EquivalentHeaderSpecItem(BaseModel):
@@ -4159,6 +4160,214 @@ def export_document_report_docx(document_id: int, payload: DocxReportRequest):
         raise HTTPException(status_code=500, detail=f"DOCX export failed: {exc}")
 
 
+_CHAT_NON_GRADE_PREFIXES = {
+    "page", "pages", "pg", "table", "tbl", "fig", "figure", "sec", "section",
+    "clause", "part", "item", "no", "num", "ref", "in", "to", "of", "for",
+    "on", "at", "by", "as", "is", "or", "an", "be", "up", "vs", "vol", "ed",
+    "yr", "ksi", "mpa", "psi", "deg", "hr", "hrs", "min", "max",
+}
+
+_CHAT_PROPERTY_KEYWORDS = (
+    "tensile", "yield", "elongation", "hardness", "strength", "impact",
+    "charpy", "ksi", "mpa", "chemical", "composition", "carbon", "manganese",
+    "chromium", "nickel", "silicon", "heat treatment", "anneal", "grain",
+    "reduction", "area", "modulus", "toughness", "properties", "table",
+)
+
+
+def _extract_chat_grade_variants(query_text: str) -> List[str]:
+    """Extract normalized grade/standard tokens (e.g. A36 -> A36, A 36, A-36; TP348 -> TP348, S34800)."""
+    if not query_text:
+        return []
+    variants: List[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        clean = val.strip()
+        if not clean:
+            return
+        low = clean.lower()
+        if low not in seen:
+            seen.add(low)
+            variants.append(clean)
+
+    for m in re.finditer(r"(?<![A-Za-z0-9])([A-Za-z]{1,4})[\s\-]?(\d{2,5}[A-Za-z]{0,2})(?![A-Za-z0-9])", query_text):
+        prefix, num = m.group(1), m.group(2)
+        if prefix.lower() in _CHAT_NON_GRADE_PREFIXES:
+            continue
+        compact = f"{prefix}{num}"
+        _add(compact)
+        _add(f"{prefix} {num}")
+        _add(f"{prefix}-{num}")
+        alias = _GRADE_ALIAS_MAP.get(compact.lower())
+        if alias:
+            for tok in re.findall(r"[A-Za-z0-9]+", alias):
+                if len(tok) >= 3:
+                    _add(tok)
+    return variants[:12]
+
+
+def _fetch_grade_boosted_chat_chunks(
+    query_text: str,
+    document_id: Optional[int] = None,
+    limit: int = 8,
+) -> List[Dict[str, Any]]:
+    """Fetch chunks matching explicit grade/standard identifiers (e.g. A36, A 36, A325, TP348, TP304)."""
+    variants = _extract_chat_grade_variants(query_text)
+    if not variants:
+        return []
+
+    q_low = (query_text or "").lower()
+    active_props = [kw for kw in _CHAT_PROPERTY_KEYWORDS if kw in q_low]
+    if any(k in q_low for k in ("mechanical", "property", "properties", "strength")):
+        for extra in ("tensile", "yield", "elongation", "ksi", "mpa"):
+            if extra not in active_props:
+                active_props.append(extra)
+
+    like_clauses = " OR ".join([f"COALESCE(dc.parent_text, dc.chunk_text, dc.content) ILIKE :gv_{i}" for i in range(len(variants))])
+    params: Dict[str, Any] = {"lim": max(limit * 4, 24)}
+    for i, v in enumerate(variants):
+        params[f"gv_{i}"] = f"%{v}%"
+
+    doc_filter = ""
+    if document_id is not None:
+        doc_filter = "AND dc.document_id = :doc_id"
+        params["doc_id"] = document_id
+
+    try:
+        with engine.connect() as connection:
+            rows = connection.execute(
+                text(f"""
+                    SELECT dc.id, dc.document_id, dc.chunk_index, dc.page_number,
+                           LEFT(COALESCE(dc.parent_text, dc.chunk_text, dc.content), 950) AS content,
+                           md.file_name
+                    FROM document_chunks dc
+                    JOIN material_documents md ON dc.document_id = md.id
+                    WHERE ({like_clauses}) {doc_filter}
+                    ORDER BY dc.document_id ASC, dc.page_number ASC NULLS LAST, dc.chunk_index ASC
+                    LIMIT :lim
+                """),
+                params,
+            ).mappings().all()
+    except Exception:
+        return []
+
+    grade_pats = _build_grade_patterns(" ".join(variants))
+    scored: List[tuple[int, int, Dict[str, Any]]] = []
+    for r in rows:
+        row = dict(r)
+        txt = row.get("content") or ""
+        # Require strict word-boundary match so e.g. A36 doesn't falsely match A360
+        if grade_pats and not any(p.search(txt) for p in grade_pats):
+            continue
+        txt_low = txt.lower()
+        prop_hits = sum(1 for kw in active_props if kw in txt_low)
+        has_table = 1 if "|" in txt else 0
+        grade_hits = sum(len(p.findall(txt)) for p in grade_pats)
+        score = (prop_hits * 4) + (has_table * 2) + min(grade_hits, 4)
+        # Prefer pages with concrete property values/tables over bare title/toc mentions
+        pg = int(row.get("page_number") or 0)
+        scored.append((score, pg, row))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in scored[:limit]]
+
+
+def retrieve_cross_document_context(
+    query_text: str, top_k: int = 12
+) -> List[Dict[str, Any]]:
+    """Cross-document RRF hybrid retrieval (pgvector cosine + PostgreSQL FTS) across all indexed PDFs."""
+    clean_query = (query_text or "").strip()
+    cand_limit = max(top_k * 3, 24)
+
+    grade_rows = _fetch_grade_boosted_chat_chunks(clean_query, document_id=None, limit=top_k)
+
+    kw_rows: List[Dict[str, Any]] = []
+    if clean_query:
+        try:
+            with engine.connect() as connection:
+                kw_res = connection.execute(
+                    text("""
+                        SELECT dc.id, dc.document_id, dc.chunk_index, dc.page_number,
+                               LEFT(COALESCE(dc.parent_text, dc.chunk_text, dc.content), 950) AS content,
+                               md.file_name,
+                               ts_rank_cd(
+                                   to_tsvector('english', COALESCE(dc.chunk_text, dc.content)),
+                                   websearch_to_tsquery('english', :q)
+                               ) AS kw_score
+                        FROM document_chunks dc
+                        JOIN material_documents md ON dc.document_id = md.id
+                        WHERE to_tsvector('english', COALESCE(dc.chunk_text, dc.content)) @@ websearch_to_tsquery('english', :q)
+                        ORDER BY kw_score DESC, dc.document_id ASC, dc.page_number ASC NULLS LAST, dc.chunk_index ASC
+                        LIMIT :lim
+                    """),
+                    {"q": clean_query, "lim": cand_limit},
+                ).mappings().all()
+                kw_rows = [dict(r) for r in kw_res]
+        except Exception:
+            kw_rows = []
+
+    vec_rows: List[Dict[str, Any]] = []
+    q_vecs = _embed_texts([clean_query]) if clean_query else [None]
+    q_vec = q_vecs[0] if q_vecs else None
+    if _HAS_PGVECTOR and q_vec is not None:
+        vec_literal = f"[{','.join(f'{x:.6f}' for x in q_vec)}]"
+        try:
+            with engine.connect() as connection:
+                vec_res = connection.execute(
+                    text("""
+                        SELECT dc.id, dc.document_id, dc.chunk_index, dc.page_number,
+                               LEFT(COALESCE(dc.parent_text, dc.chunk_text, dc.content), 950) AS content,
+                               md.file_name,
+                               (dc.embedding <=> CAST(:q_vec AS vector)) AS dist
+                        FROM document_chunks dc
+                        JOIN material_documents md ON dc.document_id = md.id
+                        WHERE dc.embedding IS NOT NULL
+                        ORDER BY dist ASC
+                        LIMIT :lim
+                    """),
+                    {"q_vec": vec_literal, "lim": cand_limit},
+                ).mappings().all()
+                vec_rows = [dict(r) for r in vec_res]
+        except Exception:
+            vec_rows = []
+
+    candidates_by_id: Dict[int, Dict[str, Any]] = {}
+    rrf_scores: Dict[int, float] = {}
+
+    for rank_idx, row in enumerate(grade_rows, start=1):
+        cid = row["id"]
+        candidates_by_id[cid] = row
+        rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (2.0 / (40 + rank_idx))
+
+    for rank_idx, row in enumerate(vec_rows, start=1):
+        cid = row["id"]
+        candidates_by_id[cid] = row
+        rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (60 + rank_idx))
+
+    for rank_idx, row in enumerate(kw_rows, start=1):
+        cid = row["id"]
+        candidates_by_id[cid] = row
+        rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (60 + rank_idx))
+
+    if not candidates_by_id:
+        return retrieve_relevant_chunks(clean_query, limit=top_k)
+
+    ranked_ids = sorted(rrf_scores.keys(), key=lambda cid: rrf_scores[cid], reverse=True)
+    page_counts: Dict[tuple[Any, Any], int] = {}
+    results: List[Dict[str, Any]] = []
+    for cid in ranked_ids:
+        row = candidates_by_id[cid]
+        pk = (row.get("document_id") or row.get("file_name"), row.get("page_number"))
+        if page_counts.get(pk, 0) >= 2:
+            continue
+        page_counts[pk] = page_counts.get(pk, 0) + 1
+        results.append(row)
+        if len(results) >= top_k:
+            break
+    return results
+
+
 @app.post("/chat-stream")
 def chat_or_report_stream(payload: ChatRequest):
     question = payload.question.strip()
@@ -4167,21 +4376,119 @@ def chat_or_report_stream(payload: ChatRequest):
 
     chunk_limit = 6
     fetch_k = 12
-    if payload.document_id is not None:
-        raw_matches = retrieve_adaptive_context(payload.document_id, question, top_k=fetch_k)
+    is_search_all = (
+        bool(payload.search_all_documents)
+        or payload.document_id is None
+        or (isinstance(payload.document_id, str) and payload.document_id.strip().lower() in ("", "all"))
+    )
+    resolved_doc_id: Optional[int] = None
+    if is_search_all:
+        raw_matches = retrieve_cross_document_context(question, top_k=fetch_k)
     else:
-        raw_matches = retrieve_relevant_chunks(question, limit=fetch_k)
+        try:
+            resolved_doc_id = int(payload.document_id)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"Invalid document_id: {payload.document_id}")
+        base_matches = retrieve_adaptive_context(resolved_doc_id, question, top_k=fetch_k)
+        boosted_matches = _fetch_grade_boosted_chat_chunks(question, document_id=resolved_doc_id, limit=chunk_limit)
+        if boosted_matches:
+            seen_ids: set[Any] = set()
+            merged: List[Dict[str, Any]] = []
+            for item in boosted_matches + base_matches:
+                cid = item.get("id")
+                key = cid if cid is not None else (item.get("page_number"), (item.get("content") or "")[:64])
+                if key in seen_ids:
+                    continue
+                seen_ids.add(key)
+                merged.append(item)
+            raw_matches = merged
+        else:
+            raw_matches = base_matches
 
-    # Diversity filter: max 2 chunks per (document_id/file_name, page_number), up to 6 chunks total
+    def _normalize_chat_page(pg_val: Any) -> Optional[int]:
+        if pg_val is None or isinstance(pg_val, bool):
+            return None
+        s_pg = str(pg_val).strip()
+        if s_pg.isdigit():
+            n_pg = int(s_pg)
+            return n_pg if n_pg > 0 else None
+        return None
+
+    def _clean_chunk_body(raw_text: str) -> str:
+        """Strip conflicting inner [Page ...] / [PDF: ...] tags and placeholder page tokens."""
+        txt = raw_text or ""
+        txt = re.sub(r"\[(?:PDF:\s*[^|\]]+\|\s*)?Page\s*[:#]?\s*(?:\d+|\?|X|unknown)\s*\]", "", txt, flags=re.IGNORECASE)
+        txt = re.sub(r"\bPage\s*(?:\?|X(?![A-Za-z0-9]))", "", txt, flags=re.IGNORECASE)
+        txt = re.sub(r"[ \t]{2,}", " ", txt)
+        txt = re.sub(r"\n{3,}", "\n\n", txt)
+        return txt.strip()
+
+    def _is_header_only_chunk(raw_text: str) -> bool:
+        """Skip chunks that contain only Markdown table headers/separators or bare TABLE titles with no data rows."""
+        lines = [ln.strip() for ln in (raw_text or "").splitlines() if ln.strip()]
+        if not lines:
+            return True
+        non_sep_lines = [ln for ln in lines if not re.fullmatch(r"[\|\s:\-=]+", ln)]
+        if not non_sep_lines:
+            return True
+        # Ignore bare table titles like "TABLE 4 Tensile Requirements" or "TABLE4 TensileRequirements"
+        content_lines = [
+            ln for ln in non_sep_lines
+            if not re.match(r"^(?:TABLE\s*\d*[A-Za-z]?)\s+[A-Za-z][A-Za-z\s,/\-()]*$", ln, flags=re.IGNORECASE)
+            and not re.fullmatch(r"(?:TABLE\s*\d*[A-Za-z]?)", ln, flags=re.IGNORECASE)
+        ]
+        if not content_lines:
+            return True
+        pipe_lines = [ln for ln in content_lines if "|" in ln]
+        other_lines = [ln for ln in content_lines if "|" not in ln]
+        if pipe_lines and not other_lines:
+            # If only a single pipe header row remains and it contains no data digits/ranges, skip it
+            if len(pipe_lines) == 1 and not re.search(r"\d", pipe_lines[0]):
+                return True
+        return False
+
+    def _is_near_duplicate_chunk(norm_text: str, tok_set: set[str], kept: List[tuple[str, set[str]]]) -> bool:
+        if not norm_text:
+            return True
+        for prev_text, prev_toks in kept:
+            if norm_text == prev_text:
+                return True
+            short_len = min(len(norm_text), len(prev_text))
+            if short_len >= 120 and (norm_text in prev_text or prev_text in norm_text):
+                return True
+            if len(tok_set) >= 10 and len(prev_toks) >= 10:
+                inter = len(tok_set & prev_toks)
+                union = len(tok_set | prev_toks)
+                if union > 0 and (inter / union) >= 0.82:
+                    return True
+        return False
+
+    # Diversity + header-only + punctuation-insensitive dedupe filter (max 2 per page, 6 chunks total)
     page_counts: Dict[tuple[Any, Any], int] = {}
+    kept_sigs: List[tuple[str, set[str]]] = []
     matches: List[Dict[str, Any]] = []
     for m in raw_matches:
-        d_key = m.get("document_id") if m.get("document_id") is not None else (payload.document_id if payload.document_id is not None else m.get("file_name"))
-        pk = (d_key, m.get("page_number"))
+        raw_content = m.get("content") or ""
+        cleaned_content = _clean_chunk_body(raw_content)
+        if _is_header_only_chunk(cleaned_content):
+            continue
+        norm_txt = re.sub(r"[^a-z0-9]+", " ", cleaned_content.lower()).strip()
+        toks = set(norm_txt.split())
+        if _is_near_duplicate_chunk(norm_txt, toks, kept_sigs):
+            continue
+        clean_pg = _normalize_chat_page(m.get("page_number"))
+        clean_fname = str(m.get("file_name") or "Document").strip()
+        d_key = m.get("document_id") if m.get("document_id") is not None else (resolved_doc_id if resolved_doc_id is not None else clean_fname)
+        pk = (d_key, clean_pg)
         if page_counts.get(pk, 0) >= 2:
             continue
         page_counts[pk] = page_counts.get(pk, 0) + 1
-        matches.append(m)
+        kept_sigs.append((norm_txt, toks))
+        clean_m = dict(m)
+        clean_m["file_name"] = clean_fname
+        clean_m["page_number"] = clean_pg
+        clean_m["content"] = cleaned_content
+        matches.append(clean_m)
         if len(matches) >= chunk_limit:
             break
 
@@ -4189,7 +4496,7 @@ def chat_or_report_stream(payload: ChatRequest):
     seen_source_pages: set[tuple[Any, Any]] = set()
     deduped_sources: List[Dict[str, Any]] = []
     for m in matches:
-        d_key = m.get("document_id") if m.get("document_id") is not None else (payload.document_id if payload.document_id is not None else m.get("file_name"))
+        d_key = m.get("document_id") if m.get("document_id") is not None else (resolved_doc_id if resolved_doc_id is not None else m.get("file_name"))
         sk = (d_key, m.get("page_number"))
         if sk not in seen_source_pages:
             seen_source_pages.add(sk)
@@ -4200,16 +4507,44 @@ def chat_or_report_stream(payload: ChatRequest):
         raise HTTPException(503, "Local Ollama is not running on 127.0.0.1:11434.")
 
     matched_files = sorted(list({m["file_name"] for m in matches}))
+
+    def _fmt_chunk_header(chunk: Dict[str, Any]) -> str:
+        fname = str(chunk.get("file_name") or "Document").strip()
+        pg_num = _normalize_chat_page(chunk.get("page_number"))
+        if pg_num is not None:
+            return f"[{fname} — Page {pg_num}]"
+        return f"[{fname}]"
+
     context_blocks = "\n\n".join([
-        f"[PDF: {m['file_name']} | Page: {m['page_number']}]\n{m['content']}"
+        f"{_fmt_chunk_header(m)}\nSource File: {m['file_name']}\n{m['content']}"
         for m in matches
     ]) if matches else "No matching passages found."
 
+    real_cite_hint = _fmt_chunk_header(matches[0]) if matches else "the exact bracketed document and numeric page header"
     strict_grounding_rules = (
-        "Never output internal tags like 'SOURCE 1', 'SOURCE 2', or 'SOURCE 3'—refer to pages naturally (e.g., 'On Page 84...'). "
-        "Never invent 'Note:' definitions explaining what percentages or columns mean unless explicitly stated in the PDF text. "
+        f"Every excerpt header gives the exact document filename and an integer numeric page (for example, {real_cite_hint}). "
+        "Inside 'Page ...', write ONLY that exact integer digit string from the chunk header—NEVER put UNS codes, grade numbers, "
+        "standard numbers, or placeholder letters like 'Page X', 'filename.pdf', or 'SOURCE 1', and NEVER invent page numbers. "
+        "Always attribute each fact to the exact Source File name shown above that excerpt; "
+        "NEVER rename or relabel a PDF (such as calling a structural steel PDF by an unrelated standard name). "
+        "Rely STRICTLY on the retrieved CONTEXT text: NEVER infer or fill in 'typical values' from general knowledge when a grade's data is absent, "
+        "and NEVER output UNS codes, grade designations, test methods, or standard names that do not appear verbatim in CONTEXT. "
+        "NEVER claim or imply that a standard or document is 'superseded', 'replaced', 'obsolete', or 'outdated' unless that exact statement explicitly appears in the retrieved excerpts. "
+        "When a retrieved excerpt contains unusually high/mismatched figures or fragmented/shifted table columns "
+        "(such as 200,000+ psi tensile values or garbled tokens like 'Under 2 × 400'), "
+        "explicitly flag the exact table/column context or state that the excerpt is ambiguous/fragmented rather than presenting it uncritically as a confirmed grade value. "
+        "Synthesize ONE clear, cohesive answer directly from the retrieved excerpts. "
+        "When retrieved excerpts show different or competing numbers for the same grade or property "
+        "(such as differing tensile or yield figures across rows, units, wall thicknesses, test conditions, or tables), "
+        "explicitly report both figures together with their exact numeric page citation and surrounding context/conditions instead of listing conflicting numbers as standalone answers. "
+        "Do NOT review passages chunk-by-chunk, and do NOT add textbook definitions or general background filler. "
+        "Use ONLY the exact base-metal family, standard title, and grade names explicitly written in CONTEXT "
+        "(never swap alloy families, such as calling stainless steel carbon steel or vice versa). "
+        "Never invent 'Note:' definitions explaining what percentages or columns mean unless explicitly stated in CONTEXT. "
+        "NEVER append a trailing disclaimer line like \"The requested information isn't present on the provided page.\" at the end of your answer; "
+        "only state concisely up front or inline when a specific requested item is absent from the retrieved excerpts. "
         "If the retrieved text only covers a subset of requested grades (e.g., 36–50 ksi out of 36–100 ksi), "
-        "state clearly which grades are present on the retrieved pages rather than claiming the table covers all grades. "
+        "state clearly which grades appear in the retrieved excerpts rather than claiming the table covers all grades. "
     )
 
     if payload.mode == "report":
@@ -4220,8 +4555,7 @@ def chat_or_report_stream(payload: ChatRequest):
             "Never guess element names for numbers unless they appear in a clearly aligned Markdown table row, "
             "never invent heat-treatment states like 'as-rolled' or 'as-tempered', and never repeat sentences or bullet points. "
             "Do NOT use outside knowledge, do NOT invent edition years, applications, or 'References' sections, "
-            "and do NOT emit inline bracketed index spam like '[Page 4] [1]', '[1]', or '[27' "
-            "(the UI already displays clickable Page References chips from metadata). "
+            "and do NOT emit trailing index spam like '[1]' or '[27'. "
             "Use these exact Markdown headings:\n"
             "## 1. Executive Summary\n"
             "## 2. Source Document & Grade Identification\n"
@@ -4238,9 +4572,8 @@ def chat_or_report_stream(payload: ChatRequest):
             "Never guess element names for numbers unless they appear in a clearly aligned Markdown table row, "
             "never invent heat-treatment states like 'as-rolled' or 'as-tempered', and never repeat sentences or bullet points. "
             "Do NOT use outside knowledge, do NOT invent edition years, applications, or 'References' sections, "
-            "and do NOT emit inline bracketed index spam like '[Page 4] [1]', '[1]', or '[27' "
-            "(the UI already renders clickable Page References chips from metadata). "
-            "State the exact Document name and give exact values/units from CONTEXT."
+            "and do NOT emit trailing index spam like '[1]' or '[27'. "
+            "Give exact values and units from CONTEXT with concise page citations."
         )
         max_tokens = 650
 
