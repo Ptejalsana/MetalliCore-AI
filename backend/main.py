@@ -246,9 +246,35 @@ _EXTRA_CHEM_TOKENS = {
     "al": "Al",
     "boron": "B",
     "b": "B",
+    "tantalum": "Ta",
+    "tanta": "Ta",
+    "ta": "Ta",
     "others": "Others",
     "other": "Others",
 }
+
+
+def _resolve_chem_footnote_limit(val_str: str, page_text: str, extra_sym: str) -> str:
+    """Resolve single-letter table footnote markers (e.g. 'I' for Columbium in TP348) from page text."""
+    v = (val_str or "").strip()
+    if not re.fullmatch(r"[A-Z]", v) or not page_text:
+        return ""
+    for m_fn in re.finditer(
+        rf"(?m)^\s*{v}\s+([^\n]+(?:\n(?![A-Z]\s+)[^\n]+){{0,2}})",
+        page_text,
+    ):
+        fn_txt = " ".join(m_fn.group(1).split()).strip()
+        # Skip table ellipsis/dot lines (e.g. "I . . . . . .") and match real prose footnotes
+        if len(re.findall(r"[A-Za-z]{3,}", fn_txt)) < 3:
+            continue
+        low = fn_txt.lower()
+        if "columbium" in low or "niobium" in low or extra_sym in {"Cb", "Nb"}:
+            if ("ten times" in low or "10 times" in low or "10x" in low) and "1.00" in low:
+                return f"{extra_sym}: 10x C min, 1.00% max (Note {v})"
+            if ("eight times" in low or "8 times" in low) and ("1.0" in low or "1.00" in low):
+                return f"{extra_sym}: 8x C min, 1.0% max (Note {v})"
+        return f"{extra_sym}: {fn_txt[:80]} (Note {v})"
+    return ""
 
 
 def _parse_chem_cell(cell_val: str) -> tuple[str, str]:
@@ -505,6 +531,8 @@ def _match_chem_token(raw_tok: str) -> Optional[str]:
         return _CHEM_HEADER_ALIASES[low]
     if low in _EXTRA_CHEM_TOKENS:
         return f"EXTRA:{_EXTRA_CHEM_TOKENS[low]}"
+    if low.startswith("tanta"):
+        return "EXTRA:Ta"
     if len(clean) >= 4 and clean[-1].isupper():
         low_trim = clean[:-1].lower()
         if low_trim in _CHEM_HEADER_ALIASES:
@@ -634,9 +662,14 @@ def _extract_grade_specs_by_coords(pdf_path: str, target_grade: str = "") -> Dic
                                     if mn != "—" and mx != "—":
                                         others_parts.append(f"{extra_sym}: {mn}-{mx}")
                                     elif mx != "—":
-                                        others_parts.append(f"{extra_sym}: {mx} max")
+                                        pct = "%" if extra_sym in {"Ta", "Cb", "Nb"} and "%" not in mx else ""
+                                        others_parts.append(f"{extra_sym}: {mx}{pct} max")
                                     else:
                                         others_parts.append(f"{extra_sym}: {mn} min")
+                                else:
+                                    fn_limit = _resolve_chem_footnote_limit(val_str, page.get_text("text") or "", extra_sym)
+                                    if fn_limit:
+                                        others_parts.append(fn_limit)
                             elif ekey in CANONICAL_CHEM_ORDER and ekey not in by_elem:
                                 if mn != "—" or mx != "—":
                                     by_elem[ekey] = (mn, mx)
@@ -1669,6 +1702,7 @@ class ChemicalCompositionItem(BaseModel):
     min_val: str = ""
     max_val: str = ""
     source_page: int = 0
+    source_pages: List[int] = Field(default_factory=list)
 
 
 class MechanicalPropertyItem(BaseModel):
@@ -1677,6 +1711,7 @@ class MechanicalPropertyItem(BaseModel):
     max_val: str = ""
     unit: str = ""
     source_page: int = 0
+    source_pages: List[int] = Field(default_factory=list)
 
 
 class MetallurgicalPropertyItem(BaseModel):
@@ -1684,6 +1719,7 @@ class MetallurgicalPropertyItem(BaseModel):
     parameter: str
     requirement: str = "Not specified in source document"
     source_page: int = 0
+    source_pages: List[int] = Field(default_factory=list)
 
 
 class EquivalentSpecificationItem(BaseModel):
@@ -1691,11 +1727,14 @@ class EquivalentSpecificationItem(BaseModel):
     standard_body: str = ""
     grade: str = ""
     source_page: int = 0
+    source_pages: List[int] = Field(default_factory=list)
     verification_status: Optional[str] = None
 
 
 class ReportSchema(BaseModel):
     scope_description: str = ""
+    scope_source_pages: List[int] = Field(default_factory=list)
+    source_pages: List[int] = Field(default_factory=list)
     material_code: str = "Not specified"
     colour_code: str = "—"
     equivalent_header_specs: List[EquivalentHeaderSpecItem] = Field(default_factory=list)
@@ -1802,11 +1841,14 @@ def _find_verification_match(
         for chunk in pool:
             content = chunk.get("content") or ""
             for tok in tokens:
-                pattern = re.compile(re.escape(tok), re.IGNORECASE)
+                if len(tok) <= 3 and tok.isalpha():
+                    pattern = re.compile(rf"(?<![A-Za-z]){re.escape(tok)}(?![A-Za-z])", re.IGNORECASE)
+                else:
+                    pattern = re.compile(re.escape(tok), re.IGNORECASE)
                 m = pattern.search(content)
                 if m:
                     excerpt = _extract_excerpt(content, m.start(), m.end(), max_len=250)
-                    matched_page = chunk.get("page_number") or preferred_page or 0
+                    matched_page = preferred_page if preferred_page > 0 else (chunk.get("page_number") or 0)
                     return "Verified", excerpt, int(matched_page)
 
     if preferred_page and preferred_page in chunks_by_page and chunks_by_page[preferred_page]:
@@ -1844,6 +1886,12 @@ def _verify_report_against_chunks(
 
     verified = dict(report_data)
 
+    def _sync_item_source_pages(item: Dict[str, Any], pg_val: int) -> None:
+        existing = [int(p) for p in (item.get("source_pages") or []) if str(p).isdigit() and int(p) > 0]
+        if pg_val > 0 and pg_val not in existing:
+            existing.append(pg_val)
+        item["source_pages"] = sorted(set(existing))
+
     for item in verified.get("chemical_composition") or []:
         status, excerpt, pg = _find_verification_match(
             [item.get("min_val"), item.get("max_val"), item.get("element")],
@@ -1855,6 +1903,7 @@ def _verify_report_against_chunks(
         item["source_excerpt"] = excerpt
         if pg:
             item["source_page"] = pg
+        _sync_item_source_pages(item, int(item.get("source_page") or 0))
 
     for item in verified.get("mechanical_properties") or []:
         status, excerpt, pg = _find_verification_match(
@@ -1867,12 +1916,15 @@ def _verify_report_against_chunks(
         item["source_excerpt"] = excerpt
         if pg:
             item["source_page"] = pg
+        _sync_item_source_pages(item, int(item.get("source_page") or 0))
 
     for item in verified.get("metallurgical_properties") or []:
         req_text = str(item.get("requirement") or "").strip()
-        if not req_text or req_text.lower() == "not specified in source document":
+        if not req_text or req_text.lower().startswith("not specified in source document"):
             item["verification_status"] = "Check Page"
             item["source_excerpt"] = ""
+            item["source_page"] = 0
+            item["source_pages"] = []
         else:
             status, excerpt, pg = _find_verification_match(
                 [req_text, item.get("parameter")],
@@ -1884,10 +1936,13 @@ def _verify_report_against_chunks(
             item["source_excerpt"] = excerpt
             if pg:
                 item["source_page"] = pg
+            _sync_item_source_pages(item, int(item.get("source_page") or 0))
 
     for item in verified.get("equivalent_specifications") or []:
         if str(item.get("verification_status") or "") == "Enriched (Web Reference)":
             item["source_excerpt"] = item.get("source_excerpt") or "Enriched (Web Reference)"
+            item["source_page"] = 0
+            item["source_pages"] = []
             continue
         status, excerpt, pg = _find_verification_match(
             [item.get("grade"), item.get("standard_body"), item.get("country")],
@@ -1899,6 +1954,7 @@ def _verify_report_against_chunks(
         item["source_excerpt"] = excerpt
         if pg:
             item["source_page"] = pg
+        _sync_item_source_pages(item, int(item.get("source_page") or 0))
 
     return verified
 
@@ -3786,14 +3842,25 @@ def generate_document_report(
         if qual_meta["designation"] and qual_meta["designation"] not in resolved_code and "astm" not in resolved_code.lower():
             resolved_code = f"{resolved_code} — ASTM {qual_meta['designation']}"
         resolved_code = " ".join(resolved_code.replace("|", " ").split()).strip()
-        # Deduplicate repeated '—'-separated segments (e.g. duplicate standard designations)
-        _seen_seg: set[str] = set()
+        # Collapse consecutive duplicate edition tokens (e.g. "01a 01a" -> "01a")
+        resolved_code = re.sub(r"\b(\d{2,4}[a-z]?)(?:\s+\1)+\b", r"\1", resolved_code, flags=re.IGNORECASE)
+        # Deduplicate repeated '—'-separated segments (e.g. duplicate standard designations like "A 312/A 312M - 01a")
+        _seen_seg_cores: List[str] = []
         _dedup_segs: List[str] = []
         for _seg in [s.strip() for s in re.split(r"\s*[—–]\s*", resolved_code) if s.strip()]:
-            _sk = re.sub(r"\s+", " ", _seg.lower())
-            if _sk not in _seen_seg:
-                _seen_seg.add(_sk)
-                _dedup_segs.append(_seg)
+            _seg_no_astm = re.sub(r"\bASTM\b", "", _seg, flags=re.IGNORECASE)
+            _core = re.sub(r"[^a-z0-9]+", "", _seg_no_astm.lower())
+            if _core and any(_core == prev or _core in prev for prev in _seen_seg_cores):
+                continue
+            # Also strip a trailing duplicate standard/edition inside the same segment (e.g. "- A 312/A 312M - 01a - A 312/A 312M - 01a")
+            _seg_clean = re.sub(
+                r"\s*[-–]\s*(?:ASTM\s+)?([A-Z]\s*\d+(?:/[A-Z]\s*\d+M?)?\s*[-–]\s*\d{2,4}[a-z]?)\s*[-–]\s*(?:ASTM\s+)?\1",
+                r" - \1",
+                _seg,
+                flags=re.IGNORECASE,
+            )
+            _seen_seg_cores.append(_core)
+            _dedup_segs.append(_seg_clean)
         if _dedup_segs:
             resolved_code = " — ".join(_dedup_segs)
 
@@ -3886,22 +3953,7 @@ def generate_document_report(
                 seen_eq_cores.add(core_tok)
                 final_eq.append(EquivalentSpecificationItem(**geq))
 
-        if (payload is None or payload.include_web_enrichment) and (m_grade or qual_meta["designation"]):
-            web_std = f"ASTM {qual_meta['designation']}" if qual_meta["designation"] else doc["file_name"].replace(".pdf", "")
-            web_eqs = _fetch_missing_equivalents_from_web(
-                standard_code=web_std,
-                grade=m_grade or topic or resolved_code,
-                model=status.get("active_model"),
-            )
-            for weq in web_eqs:
-                if _is_primary_pdf_eq(weq["standard_body"], weq["grade"]):
-                    continue
-                core_tok = weq["grade"].split("/")[0].strip().lower()
-                key = (weq["standard_body"].lower(), weq["grade"].lower())
-                if key not in seen_eq and core_tok not in seen_eq_cores:
-                    seen_eq.add(key)
-                    seen_eq_cores.add(core_tok)
-                    final_eq.append(EquivalentSpecificationItem(**weq))
+        # Keep Section 6 strictly grounded in PDF-extracted equivalents (exclude unverified web-enriched rows)
 
         # Fill all 5 columns of Section 1 header bar (Equivalent Spec. / As Per Standard) with 5 distinct standards
         std_short = f"ASTM {qual_meta['designation'].split('–')[0].split('-')[0].strip()}" if qual_meta["designation"] else doc["file_name"].replace(".pdf", "")
@@ -3949,8 +4001,15 @@ def generate_document_report(
             else:
                 clean_scope = f"This standard ({std_full}) prescribes the specifications and technical supply conditions for {raw_scope_body}."
 
+        scope_pages = sorted({
+            int(c["page_number"])
+            for c in p1_chunks
+            if c.get("page_number") is not None and int(c["page_number"]) > 0
+        })
         report_obj = ReportSchema(
             scope_description=clean_scope,
+            scope_source_pages=scope_pages,
+            source_pages=scope_pages,
             material_code=resolved_code or "Not specified in source document",
             colour_code=qual_obj.colour_code,
             equivalent_header_specs=header_specs,

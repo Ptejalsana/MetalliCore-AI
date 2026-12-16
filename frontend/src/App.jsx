@@ -108,53 +108,166 @@ function dedupeSources(sources = []) {
   return out;
 }
 
+function stripRawHtmlTags(val) {
+  return String(val ?? "").replace(/<[^>]+>/g, "").trim();
+}
+
+function indexToAlphaMarker(idx) {
+  let out = "";
+  let n = idx;
+  while (true) {
+    out = String.fromCharCode(97 + (n % 26)) + out;
+    n = Math.floor(n / 26) - 1;
+    if (n < 0) break;
+  }
+  return out;
+}
+
+function createFootnoteTracker() {
+  const keyToMarker = new Map();
+  const entries = [];
+
+  const getPages = (item) => {
+    if (!item) return [];
+    const set = new Set();
+    if (Array.isArray(item.source_pages)) {
+      for (const p of item.source_pages) {
+        const n = Number(p);
+        if (Number.isInteger(n) && n > 0) set.add(n);
+      }
+    }
+    const sp = Number(item.source_page || 0);
+    if (Number.isInteger(sp) && sp > 0) set.add(sp);
+    return Array.from(set).sort((a, b) => a - b);
+  };
+
+  const register = (pages) => {
+    if (!pages || pages.length === 0) return "";
+    const key = pages.join(",");
+    if (keyToMarker.has(key)) return keyToMarker.get(key);
+    const marker = indexToAlphaMarker(entries.length);
+    keyToMarker.set(key, marker);
+    entries.push({ marker, pages });
+    return marker;
+  };
+
+  const formatLegend = (markersUsed) => {
+    const wanted = new Set(markersUsed.filter(Boolean));
+    const items = entries.filter((e) => wanted.has(e.marker));
+    if (items.length === 0) return "";
+    return items
+      .map((e) => `<sup>${e.marker}</sup> PDF ${e.pages.length === 1 ? `Page ${e.pages[0]}` : `Pages ${e.pages.join(", ")}`}`)
+      .join("   |   ");
+  };
+
+  return { getPages, register, formatLegend };
+}
+
 function reportToMarkdown(fileName, rep) {
   if (!rep) return "";
+  const tracker = createFootnoteTracker();
   const lines = [];
-  lines.push(`### ${rep.material_code || fileName}`);
-  if (rep.scope_description) lines.push("", rep.scope_description);
+  const rawTitle = stripRawHtmlTags(rep.material_code || fileName).replace(/\b(\d{2,4}[a-z]?)(?:\s+\1)+\b/gi, "$1");
+  lines.push(`### ${rawTitle}`);
+
+  const scopePages = tracker.getPages({ source_pages: rep.scope_source_pages || rep.source_pages || [] });
+  if (scopePages.length === 0 && Array.isArray(rep.pages_analyzed) && rep.pages_analyzed.includes(1)) {
+    scopePages.push(1);
+  }
+  const scopeMarker = rep.scope_description ? tracker.register(scopePages) : "";
+  if (rep.scope_description) {
+    lines.push("", `${stripRawHtmlTags(rep.scope_description)}${scopeMarker ? ` <sup>${scopeMarker}</sup>` : ""}`);
+    const scopeLegend = tracker.formatLegend([scopeMarker]);
+    if (scopeLegend) lines.push(scopeLegend);
+  }
 
   const chem = rep.chemical_composition || [];
   if (chem.length > 0) {
+    const chemMarkers = [];
     lines.push("", "#### Chemical Composition", "| Element | Min (%) | Max (%) | Page |", "|---|---|---|---|");
     for (const c of chem) {
-      lines.push(`| ${c.element} | ${c.min_val || "—"} | ${c.max_val || "—"} | ${c.source_page || "—"} |`);
+      const mn = stripRawHtmlTags(c.min_val || "—") || "—";
+      const mx = stripRawHtmlTags(c.max_val || "—") || "—";
+      const hasVal = !["", "-", "—", "–"].includes(mn) || !["", "-", "—", "–"].includes(mx);
+      const pages = hasVal ? tracker.getPages(c) : [];
+      const mk = pages.length > 0 ? tracker.register(pages) : "";
+      if (mk) chemMarkers.push(mk);
+      const sup = mk ? ` <sup>${mk}</sup>` : "";
+      const mnCell = mn !== "—" && mx === "—" ? `${mn}${sup}` : mn;
+      const mxCell = mx !== "—" ? `${mx}${sup}` : mx;
+      const pgLabel = pages.length > 0 ? pages.join(", ") : "—";
+      lines.push(`| ${stripRawHtmlTags(c.element)} | ${mnCell} | ${mxCell} | ${pgLabel} |`);
     }
+    const chemLegend = tracker.formatLegend(chemMarkers);
+    if (chemLegend) lines.push("", chemLegend);
   }
 
   const mech = rep.mechanical_properties || [];
   if (mech.length > 0) {
+    const mechMarkers = [];
     lines.push("", "#### Mechanical Properties", "| Property | Min | Max | Page |", "|---|---|---|---|");
     for (const m of mech) {
-      const unit = m.unit ? ` ${m.unit}` : "";
-      lines.push(`| ${m.property_name} | ${m.min_val || "—"}${m.min_val && m.min_val !== "—" ? unit : ""} | ${m.max_val || "—"}${m.max_val && m.max_val !== "—" ? unit : ""} | ${m.source_page || "—"} |`);
+      const unit = m.unit ? ` ${stripRawHtmlTags(m.unit)}` : "";
+      const pages = tracker.getPages(m);
+      const mk = pages.length > 0 ? tracker.register(pages) : "";
+      if (mk) mechMarkers.push(mk);
+      const sup = mk ? ` <sup>${mk}</sup>` : "";
+      const mn = stripRawHtmlTags(m.min_val || "—") || "—";
+      const mx = stripRawHtmlTags(m.max_val || "—") || "—";
+      const pgLabel = pages.length > 0 ? pages.join(", ") : "—";
+      lines.push(
+        `| ${stripRawHtmlTags(m.property_name)}${sup} | ${mn !== "—" ? `${mn}${unit}` : "—"} | ${mx !== "—" ? `${mx}${unit}` : "—"} | ${pgLabel} |`
+      );
     }
+    const mechLegend = tracker.formatLegend(mechMarkers);
+    if (mechLegend) lines.push("", mechLegend);
   }
 
   const met = (rep.metallurgical_properties || []).filter(
     (mp) => mp.requirement && !mp.requirement.toLowerCase().startsWith("not specified")
   );
   if (met.length > 0) {
-    lines.push("", "#### Metallurgical Properties", "| Clause | Parameter | Requirement |", "|---|---|---|");
+    const metMarkers = [];
+    lines.push("", "#### Metallurgical Properties", "| Clause | Parameter | Requirement | Page |", "|---|---|---|---|");
     for (const mp of met) {
-      lines.push(`| \`${mp.clause}\` | **${mp.parameter}** | ${mp.requirement} |`);
+      const pages = tracker.getPages(mp);
+      const mk = pages.length > 0 ? tracker.register(pages) : "";
+      if (mk) metMarkers.push(mk);
+      const sup = mk ? ` <sup>${mk}</sup>` : "";
+      const pgLabel = pages.length > 0 ? pages.join(", ") : "—";
+      lines.push(
+        `| \`${stripRawHtmlTags(mp.clause)}\` | **${stripRawHtmlTags(mp.parameter)}** | ${stripRawHtmlTags(mp.requirement)}${sup} | ${pgLabel} |`
+      );
     }
+    const metLegend = tracker.formatLegend(metMarkers);
+    if (metLegend) lines.push("", metLegend);
   }
 
-  const eq = rep.equivalent_specifications || [];
+  const eq = (rep.equivalent_specifications || []).filter(
+    (e) => !String(e.verification_status || "").toLowerCase().includes("web")
+  );
   if (eq.length > 0) {
-    lines.push("", "#### Equivalent Specifications", "| Country | Standard Body | Equivalent Grade | Status |", "|---|---|---|---|");
+    const eqMarkers = [];
+    lines.push("", "#### Equivalent Specifications", "| Country | Standard Body | Equivalent Grade | Page |", "|---|---|---|---|");
     for (const e of eq) {
-      const st = e.verification_status || (e.source_page > 0 ? `PDF p.${e.source_page}` : "Web Reference");
-      lines.push(`| ${e.country} | ${e.standard_body} | \`${e.grade || e.equivalent_grade}\` | ${st} |`);
+      const pages = tracker.getPages(e);
+      const mk = pages.length > 0 ? tracker.register(pages) : "";
+      if (mk) eqMarkers.push(mk);
+      const sup = mk ? ` <sup>${mk}</sup>` : "";
+      const pgLabel = pages.length > 0 ? pages.join(", ") : "—";
+      lines.push(
+        `| ${stripRawHtmlTags(e.country)} | ${stripRawHtmlTags(e.standard_body)} | \`${stripRawHtmlTags(e.grade || e.equivalent_grade)}\`${sup} | ${pgLabel} |`
+      );
     }
+    const eqLegend = tracker.formatLegend(eqMarkers);
+    if (eqLegend) lines.push("", eqLegend);
   }
 
   return lines.join("\n");
 }
 
 function renderInline(text) {
-  const parts = String(text).split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  const parts = String(text).split(/(\*\*[^*]+\*\*|`[^`]+`|<sup>[^<]+<\/sup>)/g);
   return parts.map((part, i) => {
     if (part.startsWith("**") && part.endsWith("**")) {
       return <strong key={i}>{part.slice(2, -2)}</strong>;
@@ -164,6 +277,13 @@ function renderInline(text) {
         <code key={i} className="mc-inline-code">
           {part.slice(1, -1)}
         </code>
+      );
+    }
+    if (part.startsWith("<sup>") && part.endsWith("</sup>")) {
+      return (
+        <sup key={i} className="mc-sup">
+          {part.slice(5, -6)}
+        </sup>
       );
     }
     return part;

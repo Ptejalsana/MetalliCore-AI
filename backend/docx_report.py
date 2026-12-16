@@ -30,6 +30,12 @@ def _clean_cell_str(val: Any) -> str:
     return re.sub(r"<[^>]+>", "", str(val or "")).strip()
 
 
+def _dedupe_repeated_edition(text_val: str) -> str:
+    """Collapse consecutive repeated edition/standard tokens such as '01a 01a' -> '01a'."""
+    cleaned = " ".join((text_val or "").split()).strip()
+    return re.sub(r"\b(\d{2,4}[a-z]?)(?:\s+\1)+\b", r"\1", cleaned, flags=re.IGNORECASE)
+
+
 def _set_run_font(run, size_pt: int = 10, bold: bool = False, italic: bool = False) -> None:
     run.font.name = "Times New Roman"
     run.font.size = Pt(size_pt)
@@ -214,14 +220,16 @@ def _build_docx_document(
     _set_run_font(f_r2, size_pt=9)
     _add_field(fp, "NUMPAGES", size_pt=9)
 
-    standard_code = _clean_cell_str(
-        report_data.get("standard_code")
-        or report_data.get("material_code")
-        or "Not specified in source document"
-    ).replace("|", " ")
-    standard_code = " ".join(standard_code.split()).strip()
+    standard_code = _dedupe_repeated_edition(
+        _clean_cell_str(
+            report_data.get("standard_code")
+            or report_data.get("material_code")
+            or "Not specified in source document"
+        ).replace("|", " ")
+    )
     colour_val = _clean_cell_str(report_data.get("colour") or report_data.get("colour_code") or "—") or "—"
     scope_desc = _clean_cell_str(report_data.get("scope_description") or "")
+    pages_analyzed = report_data.get("pages_analyzed") or []
 
     # 1. SCOPE:
     _add_section_heading(doc, "1. SCOPE:")
@@ -246,7 +254,13 @@ def _build_docx_document(
     # Row 0: Code (merged across 5 data columns)
     _set_cell_text(scope_tbl.cell(0, 0), "Code", align=WD_ALIGN_PARAGRAPH.CENTER, bold=True, size_pt=10)
     merged_code = scope_tbl.cell(0, 1).merge(scope_tbl.cell(0, 5))
-    _set_cell_text(merged_code, standard_code, align=WD_ALIGN_PARAGRAPH.CENTER, bold=True, size_pt=10)
+    _set_cell_text(
+        merged_code,
+        standard_code,
+        align=WD_ALIGN_PARAGRAPH.CENTER,
+        bold=True,
+        size_pt=10,
+    )
 
     # Row 1: Colour (merged across 5 data columns)
     _set_cell_text(scope_tbl.cell(1, 0), "Colour", align=WD_ALIGN_PARAGRAPH.CENTER, bold=True, size_pt=10)
@@ -294,22 +308,22 @@ def _build_docx_document(
 
     # 3. CHEMICAL COMPOSITION:
     _add_section_heading(doc, "3. CHEMICAL COMPOSITION:")
-    std_desig = _clean_cell_str(report_data.get("standard_designation") or "")
-    grade_only = _clean_cell_str(report_data.get("selected_grade_label") or "")
+    std_desig = _dedupe_repeated_edition(_clean_cell_str(report_data.get("standard_designation") or ""))
+    grade_only = _dedupe_repeated_edition(_clean_cell_str(report_data.get("selected_grade_label") or ""))
     if not std_desig:
         m_std = re.search(r"(ASTM\s+[A-Z]\s*\d+(?:/[A-Z]\s*\d+M?)?(?:\s*[-–]\s*\d+[a-z]?)?)", standard_code, re.IGNORECASE)
         if m_std:
-            std_desig = m_std.group(1).strip()
+            std_desig = _dedupe_repeated_edition(m_std.group(1).strip())
         else:
             raw_fn = file_name.replace(".pdf", "")
             raw_fn = re.sub(r";[A-Za-z0-9_]+$", "", raw_fn).replace("_", "/").strip(" /-_")
-            std_desig = raw_fn or "the source standard"
+            std_desig = _dedupe_repeated_edition(raw_fn) or "the source standard"
     if not grade_only:
         grade_only = standard_code
         if std_desig and std_desig in grade_only:
             grade_only = grade_only.replace(std_desig, "")
             grade_only = re.sub(r"\s*[—–-]+\s*", " ", grade_only)
-            grade_only = " ".join(grade_only.split()).strip() or standard_code
+            grade_only = _dedupe_repeated_edition(grade_only) or standard_code
 
     has_chem_values = any(
         (_clean_cell_str(item.get("min_val") or "—") not in {"", "-", "—", "–"})
@@ -450,7 +464,12 @@ def _build_docx_document(
 
     # 6. EQUIVALENT SPECIFICATIONS: (3-column bordered table, widths [1.55, 2.45, 2.75] = 6.75 in)
     _add_section_heading(doc, "6. EQUIVALENT SPECIFICATIONS:")
-    eq_rows: List[Dict[str, Any]] = report_data.get("equivalent_specifications") or []
+    raw_eq_rows: List[Dict[str, Any]] = report_data.get("equivalent_specifications") or []
+    # Exclude unverified web-enriched rows from Section 6 unless verified in source PDF
+    eq_rows = [
+        item for item in raw_eq_rows
+        if "web" not in str(item.get("verification_status") or "").lower()
+    ]
     eq_widths = [1.55, 2.45, 2.75]
     if eq_rows:
         eq_tbl = doc.add_table(rows=len(eq_rows) + 1, cols=3)
@@ -492,7 +511,6 @@ def _build_docx_document(
         )
 
     # Appendix: Source Verification Summary (no trailing blank page break)
-    pages_analyzed = report_data.get("pages_analyzed") or []
     pages_str = ", ".join(str(p) for p in pages_analyzed) if pages_analyzed else "N/A"
     p_app_hdr = doc.add_paragraph()
     p_app_hdr.paragraph_format.space_before = Pt(10)
@@ -526,13 +544,11 @@ def _build_docx_document(
         st = str(met_item.get("verification_status") or "")
         if req_t and not req_t.lower().startswith("not specified") and pg > 0 and st == "Verified":
             ver_rows.append(("Section 5: Metallurgical Properties", f"{met_item.get('clause', '')} {met_item.get('parameter', '')}".strip(), f"Verified (PDF Page {pg})"))
-    for eq_item in report_data.get("equivalent_specifications") or []:
+    for eq_item in eq_rows:
         eq_status = str(eq_item.get("verification_status") or "")
         eq_pg = int(eq_item.get("source_page") or 0)
         eq_lbl = f"{_clean_cell_str(eq_item.get('standard_body') or '')} {_clean_cell_str(eq_item.get('equivalent_grade') or eq_item.get('grade') or '')}".strip()
-        if "web" in eq_status.lower():
-            ver_rows.append(("Section 6: Equivalent Specifications", eq_lbl, "Enriched (Web Reference)"))
-        elif eq_pg > 0 and eq_status == "Verified":
+        if eq_pg > 0 and eq_status == "Verified":
             ver_rows.append(("Section 6: Equivalent Specifications", eq_lbl, f"Verified (PDF Page {eq_pg})"))
 
     if ver_rows:
